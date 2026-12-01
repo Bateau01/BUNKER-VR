@@ -1,10 +1,10 @@
-# Amnesia: The Bunker VR
+# Amnesia: The Bunker VR Mod
 
 A native full-VR conversion mod for Amnesia: The Bunker, created using its existing HPL3.5 engine. Includes 6DOF Motion controls, manual/physical interactions, native VR settings, and stereoscopic rendering.
 
-<img width="1734" height="907" alt="Bunker VR default controls" src="images/bunker-vr-controls.png" />
+<img width="1734" height="907" alt="Bunker VR default controls" src="https://github.com/user-attachments/assets/86d620e5-debe-418e-9919-e57dd4f1745e" />
 
-<img width="1024" height="1536" alt="Bunker VR storage and gestures" src="images/bunker-vr-body.png" />
+<img width="1024" height="1536" alt="Bunker VR storage and gestures" src="https://github.com/user-attachments/assets/c9b398fe-b25d-4965-9f07-37b981ecb837" />
 
 # Features and validation status
 
