@@ -6,9 +6,7 @@ A native full-VR conversion mod for Amnesia: The Bunker, created using its exist
 
 <img width="1024" height="1536" alt="Bunker VR storage and gestures" src="https://github.com/user-attachments/assets/c9b398fe-b25d-4965-9f07-37b981ecb837" />
 
-# Features and validation status
-
-This inventory describes included implementation, not a claim that every interaction or hardware combination has passed physical testing.
+# Features
 
 ## Rendering and presentation
 
@@ -166,3 +164,5 @@ A: Enable "Desktop mirror" in your VR settings, under "VIDEO". You might need to
 ## AI Disclaimer
 
 This project was created with AI assistance. Despite that, I've already poured over 300 hours on this project. HPL3.5 is not an easy engine to work with, and this mod took a lot of iterating, testing, decompilation, fixing, and testing again.
+
+Please don't use my code without my explicit permission.
