@@ -1,0 +1,1228 @@
+#include "interfaces/Prop_Interface.hps"
+#include "base/Player_Types.hps"
+#include "helpers/helper_game.hps"
+#include "helpers/helper_effects.hps"
+#include "helpers/helper_props.hps"
+#include "utilities/Utility_JointFix.hps"
+#include "custom/components/ComponentInterfaces_Custom.hps"
+
+//------------------------------------------------------------
+
+const float gfSwingDoor_BlockedMoveMaxSpeedMul = 0.2f;
+const float gfSwingDoor_BlockedMoveMaxSpeedCeil = 0.4f;
+const float gfSwingDoor_BlockedMoveSpeedFactorMul = 5.0f;
+
+//------------------------------------------------------------
+
+class cScrPropSwingDoor : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    void _Global_BunkerVRDoorGripSurface()
+    {
+        iPhysicsBody@ body=cLux_ID_Body(cScript_GetGlobalArgID(0));
+        // R88e (user on 1830: the cabinet latch "was difficult to grab"; hooklatch r88f60: a touch on the
+        // latch alone started nothing): a LockBody that is its own moving part on its own hinge (only
+        // arsenal_wall_locker's S-hook latch) is gripped like the native interaction does (OnInteract with
+        // the lock body: the swing-door state drives that body's own joint, GetJoint(0)).
+        bool hingedLock=body !is null && body is mpLockBody && body.GetMass()>0 && body.GetJointNum()>0 &&
+            cPhysics_ToJointHinge(body.GetJoint(0)) !is null && body.GetJoint(0).GetChildBody() is body;
+        cScript_SetGlobalReturnBool(body !is null && (hingedLock || (body !is mpLockBody &&
+            (body is mpDoorBody || body is mpHandleBody || BunkerVRDoorLeaf(body)))));
+    }
+    // R88u (user on 1906: "When I open one door in a cabinet or locker that has two doors halves, I can open one
+    // half of the door, but I can't interact with the other half"): locker_metal, locker_medical(_arsenal) and
+    // french_dresser_two_door are ONE swing door with two leaves, each the child of its own hinge on the same frame.
+    // Natively OnInteract keeps the touched leaf and the swing-door state drives that leaf's own joint
+    // (PlayerState_Interact_RotateBase: pBody.GetJoint(0)); this gate accepted only mpDoorBody (the first leaf).
+    // A leaf is a dynamic, non-lock body of THIS door that is the child of a hinge whose parent is the main
+    // door's frame (mpHingeJoint's parent), so a handle or latch on another joint is not a leaf.
+    bool BunkerVRDoorLeaf(iPhysicsBody@ body)
+    {
+        if(body is null || body is mpLockBody || mpHingeJoint is null || body.GetMass()<=0 || body.GetJointNum()==0)return false;
+        iPhysicsJoint@ joint=body.GetJoint(0);
+        if(cPhysics_ToJointHinge(joint) is null || joint.GetChildBody() !is body || joint.GetParentBody() !is mpHingeJoint.GetParentBody())return false;
+        for(int i=0;i<mBaseObj.GetBodyNum();++i)if(mBaseObj.GetBody(i) is body)return true;
+        return false;
+    }
+    // R14 latch-frame route (touch_selection ResolveLatchFrame): the leaf
+    // hinged to this static frame body, if any. Read-only.
+    // R88u: with two leaves on the frame, the leaf whose hinge pivot is nearest the contact. The caller passes the
+    // contact as arg 2 with arg 3 = 0x4C46 ('LF'); without it (or with one leaf) the main door leaf, as before.
+    void _Global_BunkerVRDoorLatchFrame()
+    {
+        iPhysicsBody@ frame=cLux_ID_Body(cScript_GetGlobalArgID(0));
+        bool ok=frame !is null && mpDoorBody !is null && mpHingeJoint !is null && frame !is mpDoorBody &&
+            frame !is mpLockBody && mpHingeJoint.GetParentBody() is frame;
+        cScript_SetGlobalReturnBool(ok);
+        if(!ok)return;
+        iPhysicsBody@ leaf=mpDoorBody;
+        if(cScript_GetGlobalArgInt(3)==0x4C46)
+        {
+            cVector3f contact=cScript_GetGlobalArgVector3f(2);
+            float best=cMath_Vector3Dist(mpHingeJoint.GetPivotPoint(),contact);
+            for(int i=0;i<mBaseObj.GetBodyNum();++i)
+            {
+                iPhysicsBody@ b=mBaseObj.GetBody(i);
+                if(b is null || b is mpDoorBody || !BunkerVRDoorLeaf(b))continue;
+                float d=cMath_Vector3Dist(b.GetJoint(0).GetPivotPoint(),contact);
+                if(d<best){best=d;@leaf=b;}
+            }
+        }
+        cScript_SetGlobalArgID(1,leaf.GetID());
+    }
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		mbClosed = false;
+		mbLocked = false;	
+		mbBlocked = false;
+		mbIsInteracting = false;
+
+		mbDisableSnapClose = false;
+		mbAutoClose = false;
+		mfAutoCloseCount = 0.f;
+
+		mfInteractSoundCount =0;
+		
+		mbInteractConnectionMovementActive = false;
+		
+		mBaseObj.SetAutoSleep(true);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void SetupDoorPhysics(float afOpenAmount)
+	{
+		mBaseObj.SetIgnoreDynamicAvoidance(true);
+		
+		////////////////////////////////////
+		// Set open amount
+		if(afOpenAmount>0)
+		{
+			SetOpenAmount(afOpenAmount);
+			mBaseObj.SetIsClosedDoor(false);
+		}
+		
+		////////////////////////////////////
+		// Just set closed using no effects
+		else
+		{
+			SetClosed(true, false);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		//////////////////////////
+		// Type variabels
+		mfMoveMaxSpeed = apVars.GetVarFloat("MoveMaxSpeed", 13.5f);
+		mfMoveSlowDownFactor = apVars.GetVarFloat("MoveSlowDownFactor", 3.0f);
+		mfMoveSpeedFactor = apVars.GetVarFloat("MoveSpeedFactor", 1.0f);
+		
+		mbCanInteractWithStaticBody = apVars.GetVarBool("CanInteractWithStaticBody", false);
+		mbAutoClose = apVars.GetVarBool("AutoClose", false);
+		
+		mfBlockedMaxAngle = apVars.GetVarFloat("BlockedMaxAngle", 2.0f);
+		
+		msCloseOnSound = apVars.GetVarString("CloseOnSound", "");
+		msCloseOffSound = apVars.GetVarString("CloseOffSound", "");
+		msLockOnSound = apVars.GetVarString("LockOnSound", "");
+		msLockOffSound = apVars.GetVarString("LockOffSound", "");
+		msInteractLockedSound = apVars.GetVarString("InteractLockedSound", "");
+		msBlockOnSound = apVars.GetVarString("BlockOnSound", "");
+		msBlockOffSound = apVars.GetVarString("BlockOffSound", "");
+
+		msHandleUpAnimation = apVars.GetVarString("HandleUpAnimation", "");
+		msHandleDownAnimation = apVars.GetVarString("HandleDownAnimation", "");
+		msHandleLockedAnimation = apVars.GetVarString("HandleLockedAnimation", "");
+		msHandleMovingAnimation = apVars.GetVarString("HandleMovingAnimation", "");
+		mvHandleMovingRepetition.x = apVars.GetVarFloat("HandleMovingRepetitionMin", 0.25);
+		mvHandleMovingRepetition.y = apVars.GetVarFloat("HandleMovingRepetitionMax", 0.5);
+		
+		mBaseObj.SetIsDoor(apVars.GetVarBool("AgentDoor", true));
+		
+		////////////////////////////////////
+		// Get joint and door body
+		tString sHandleBody = mBaseObj.GetName() + "_" + apVars.GetVarString("HandleBody", "");
+		@mpHandleBody = null;
+		
+		tString sLockBody = mBaseObj.GetName() + "_" + apVars.GetVarString("LockBody", "");
+		@mpLockBody = null;
+		
+		for (int i = 0; i < mBaseObj.GetJointNum(); i++)
+		{
+			iPhysicsJointHinge@ pHinge = cPhysics_ToJointHinge(mBaseObj.GetJoint(i));
+			iPhysicsBody@ pHingeChildBody = pHinge.GetChildBody();
+			
+			if (pHingeChildBody.GetName() == sHandleBody || pHingeChildBody.GetName() == sLockBody)
+				continue;
+				
+			@mpHingeJoint = pHinge;
+			@mpDoorBody = pHingeChildBody;
+			break;
+		}
+		
+		mfAngularLimitDefault = mpDoorBody.GetMaxAngularSpeed();
+		mfAngularDampingDefault = mpDoorBody.GetAngularDamping();
+		
+		////////////////////////////////
+		// Get index of door body
+		mlDoorBodyIndex =0;
+		for(int i=0; i<mBaseObj.GetBodyNum(); ++i)
+		{
+			iPhysicsBody@ pBody = mBaseObj.GetBody(i);
+			if(pBody is mpDoorBody)
+				mlDoorBodyIndex = i;
+			else if(pBody.GetName() == sHandleBody)
+				@mpHandleBody = pBody;
+			else if (pBody.GetName() == sLockBody)
+				@mpLockBody = pBody;
+		}
+
+		if(mpHandleBody !is null)
+		{
+			/////////
+			// Get joint connected to the handle
+			for(int i=0; i<mBaseObj.GetJointNum(); ++i)
+			{
+				iPhysicsJoint@ pJoint = mBaseObj.GetJoint(i);
+
+				if(pJoint.GetChildBody() is mpHandleBody)
+				{
+					@mpHandleJoint = cPhysics_ToJointHinge(pJoint);
+					mfMaxHandleAngle = mpHandleJoint.GetMaxAngle();
+					break;
+				}
+			}
+		}
+
+		///////////////////////
+		//Set update properties
+		mpHingeJoint.SetStickyMinLimit(true);
+		mpHingeJoint.SetStickyMaxLimit(true);
+		
+		///////////////////////
+		// Setup joint sounds
+		tString sMoveSound = apVars.GetVarString("MoveSound", "");
+		if (sMoveSound != "")
+		{
+			mpHingeJoint.SetMoveSound(sMoveSound);
+			mpHingeJoint.SetMoveSpeedType(ePhysicsJointSpeed_Angular);
+		}
+		float fMinMoveSoundSpeed = apVars.GetVarFloat("MinMoveSoundSpeed", -1);
+		if (fMinMoveSoundSpeed >= 0)
+		{
+			mpHingeJoint.SetMinMoveSpeed(fMinMoveSoundSpeed);
+		}
+		msMaxOpenSound = apVars.GetVarString("MaxOpenSound", "");
+		mfMaxOpenSoundMinSpeed = apVars.GetVarFloat("MaxOpenSoundMinSpeed", 0);
+		if (msMaxOpenSound != "")
+			mpHingeJoint.SetMaxLimitSound(msMaxOpenSound, mfMaxOpenSoundMinSpeed);
+		
+		if (msCloseOnSound != "")
+			mpHingeJoint.SetMinLimitSound(msCloseOnSound, mfMaxOpenSoundMinSpeed);
+			
+			
+		msInteractBlockedSound = apVars.GetVarString("InteractBlockedSound", "");
+
+		// Allow c++ bug fix to reset the joint to its inital position if it disappears
+		bool bJointResetFix = apInstanceVars.GetVarBool("JointResetFix", false);
+		mpHingeJoint.SetAllowPositionReset(bJointResetFix);
+
+		///////////////////////
+		//Set up data
+		mfMaxAngle = mpHingeJoint.GetMaxAngle();
+		
+		cVector3f vHingeToBody = mpDoorBody.GetLocalPosition() - mpHingeJoint.GetPivotPoint();
+		mvDoorwayDir = cMath_Vector3Cross(vHingeToBody, mpHingeJoint.GetPinDir());
+		mvDoorwayDir.Normalize();
+		
+		//////////////////////////
+		//Instance variables
+		mbDisableBreakable = apInstanceVars.GetVarBool("DisableBreakable",false);
+
+		SetLocked(apInstanceVars.GetVarBool("Locked",false),false);
+		SetBlocked(apInstanceVars.GetVarBool("Blocked",false),false);
+		mfStartOpenAmount = apInstanceVars.GetVarFloat("OpenAmount",0);
+
+		mbIsHatch = apInstanceVars.GetVarBool("IsHatch", false);
+		mbHatchIgnorePlayerPosition = apInstanceVars.GetVarBool("HatchIgnorePlayersPosition", false);
+		mbOpenableByAgent = apInstanceVars.GetVarBool("OpenableByAgent", true);
+		
+		msBreakChildEntity = apInstanceVars.GetVarString("BreakChildEntity","");
+			
+		/////////////
+		// Dont normalize animations
+		mBaseObj.StopAllAnimations(0);
+		mBaseObj.SetNormalizeAnimationWeights(false);
+		
+		mJointFix.Init(mpDoorBody);
+		
+		/////////////
+		// Wooden Breakable
+		@mpWoodenBreakableComponent = UserComponent_WoodenBreakableComponent_Create(mBaseObj);
+		mpWoodenBreakableComponent.SetMainBody(mpDoorBody);
+		mpWoodenBreakableComponent.SetupAfterLoad(apWorld, apVars, apInstanceVars);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	bool mbHasSetOpenAmount = false;
+	bool mbMaxOpenSoundPlayed = false;
+
+	void OnUpdate(float afTimeStep)
+	{
+		if(!mbHasSetOpenAmount)
+		{
+			mbHasSetOpenAmount = true;
+			SetupDoorPhysics(mfStartOpenAmount);
+		}
+
+		//cLux_AddDebugMessage("Max Angle: "+mbAutoClose);
+		mfInteractSoundCount-=afTimeStep;
+		mfMovingRepetitionCount-= afTimeStep;
+        
+		//////////////////////
+		// Auto-close
+		if (mbAutoClose && mbClosed == false && mBaseObj.IsInteractedWith() == false)
+		{
+			mfAutoCloseCount -= afTimeStep;
+			if (mfAutoCloseCount <= 0.f)
+			{
+				mfAutoCloseCount = 0.1f;
+				AddDoorBodyImpulse(-0.05f);
+			}
+		}
+		
+		//////////////////////
+		// If the door is close to 0 angle, then close it
+		bool bShouldClose = cMath_Abs(mpHingeJoint.GetAngle()) < cMath_ToRad(5);
+		
+		// Update closed flag even when interacted with
+		if (mBaseObj.IsInteractedWith())
+		{
+			mBaseObj.SetIsClosedDoor(bShouldClose);
+		}
+		
+		if(mbClosed==false && mBaseObj.IsInteractedWith()==false && mbDisableSnapClose == false)
+		{
+			if (bShouldClose)
+			{
+				SetClosed(true, true);
+			}
+		}
+
+		if(mbIsInteracting)
+		{
+			if(mBaseObj.IsInteractedWith() == false)
+			{
+				mbIsInteracting = false;
+				PlayAnimation(msHandleUpAnimation, 0.25);
+			}
+		}
+
+		if(mpHandleBody !is null &&
+			mpHandleJoint !is null)
+		{
+			mfHandleUpdateCount += afTimeStep;
+
+			if(mbIsInteracting)
+			{
+				mfHandleUpdateCount = 0.0;
+				mpHandleBody.AddForce(cVector3f(0, -512 * afTimeStep, 0));
+			}
+			else if(mfHandleUpdateCount < 5.0)
+			{		
+				mpHandleBody.AddForce(cVector3f(0, 128 * afTimeStep, 0));
+			}
+		}
+		
+		//////////////////////
+		// Change state
+		if (mbClosed)
+		{
+			ChangeState(-1,false,false);
+		}
+		else
+		{
+			ChangeState(1,false,false);
+		}		
+		
+		//////////////////////
+		// Interact connections
+		UpdateInteractConnection();
+	}	
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep)
+	{
+		// Hack for trying to cure Newton instability
+		mJointFix.Update(mBaseObj,mpDoorBody);
+	}
+	
+	//-----------------------------------------------------------
+	
+	void UpdateInteractConnection()
+	{
+		///////////////////////////////
+		// Update leader
+		if (mbInteractConnectionMovementActive == false)
+			mBaseObj.UpdateInteractConnectionLeader();
+			
+		mbInteractConnectionMovementActive = false;
+		
+		//////////////////////
+		// Broadcast state
+		float fAngle = cMath_Abs(mpHingeJoint.GetAngle());
+		float fT = fAngle / cMath_Max(cMath_Abs(mfMaxAngle), 0.001f);
+		mBaseObj.ChangeInteractConnectionState(fT);
+	}
+	
+	//-----------------------------------------------------------
+
+	void PlayAnimation(const tString&in asName, float afFadeTime)
+	{
+		/////////////////
+		// Stop all other animations
+		if(asName != msHandleUpAnimation) mBaseObj.StopAnimation(msHandleUpAnimation, afFadeTime);
+		if(asName != msHandleDownAnimation) mBaseObj.StopAnimation(msHandleDownAnimation, afFadeTime);
+		if(asName != msHandleLockedAnimation) mBaseObj.StopAnimation(msHandleLockedAnimation, afFadeTime);
+
+		if(asName != "") mBaseObj.PlayAnimation(asName, afFadeTime, false, true, "", false);
+	}
+	
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+		SetupDoorPhysics(0.0f);
+
+		mpWoodenBreakableComponent.ResetProperties();
+
+		//////////////////////////////
+		// Enable all bodies and meshes
+		for(int i=0; i<mBaseObj.GetBodyNum(); ++i)
+		{
+			iPhysicsBody @pBody = mBaseObj.GetBody(i);
+			if(pBody.GetMass()==0) continue;
+
+			pBody.SetActive(true);
+
+			/////////////////////////////////////////
+			// Check what children math mesh entity sub entities
+			cEntity3DIterator@ entIt = pBody.GetChildIterator();
+			while(entIt.HasNext())
+			{
+				iEntity3D @pEntity = entIt.Next();
+				for(int j=0; j<mBaseObj.GetMeshEntity().GetSubMeshEntityNum(); ++j)
+				{
+					iEntity3D @pEnt = mBaseObj.GetMeshEntity().GetSubMeshEntity(j);
+					if(pEnt is pEntity)
+					{
+						cSubMeshEntity@ pMeshEnt = cast<cSubMeshEntity@>(pEnt);
+						pMeshEnt.SetActive(true);
+						pMeshEnt.SetVisible(true);
+					}
+				}
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+		if (m_idDestructionSource != tID_Invalid)
+			GameStats_IncreaseEntryAmount(eHeroStats_DoorsDestroyed);
+		
+		mpWoodenBreakableComponent.BeforeEntityDestruction();
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(iPhysicsBody@ apBodyHit, const cVector3f&in avOrigin, const cVector3f&in avHitPos, cLuxDamageProperties@ apDamageProps)
+	{
+		if (mbDisableBreakable) return;
+		
+		if (mBaseObj.GetHealth() <= 0.f)
+		{
+			iLuxEntity@ pSourceEnt = cLux_ID_Entity(apDamageProps.m_idSource);
+			
+			if (pSourceEnt !is null &&
+				apDamageProps.mDamageType == eDamageType_Gun &&
+				pSourceEnt.GetName() == "Player")
+			{
+				Achievement_Unlock(eAchievement_Improviser);
+			}
+				
+			cLuxProp@ pSource = cLux_ID_Prop(apDamageProps.m_idSource);
+			if (pSource is null) return;
+			
+			if (pSource.GetClassName() == "cScrPropExplosiveBarrel")
+				Achievement_Unlock(eAchievement_Saboteur);
+				
+			m_idDestructionSource = apDamageProps.m_idSource;
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+		if (mbDisableBreakable) return;
+		
+		cLuxMap@ pMap = mBaseObj.GetMap();
+		if (pMap is null) return;
+		
+		/////////////////////
+		// Wooden breakable health change
+		mpWoodenBreakableComponent.OnHealthChange();
+		
+		/////////////////////
+		// Broken?
+		if (mBaseObj.GetHealth() <= 0.f)
+		{
+			/////////////////////
+			// Break child
+			if (msBreakChildEntity != "")
+			{
+				tID idChild = pMap.GetEntityIDByName(msBreakChildEntity);
+				cLuxProp@ pProp = cLux_ToProp(cLux_ID_Entity(idChild));
+				
+				pProp.SetHealth(0.f);
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void ChangeState(int alState, bool abEffects, bool abChangeConnectionState = true)
+	{
+		if(mlCurrentState == alState) return;
+		
+		mBaseObj.SetSaveDataIsUpdated(true);
+
+		mlCurrentState = alState;
+		
+		/////////////////
+		//Max
+		if(mlCurrentState == 1)
+		{
+			if (abChangeConnectionState) mBaseObj.ChangeConnectionState(1);
+		}
+		/////////////////
+		//Min
+		else if(mlCurrentState == -1)
+		{
+			if (abChangeConnectionState) mBaseObj.ChangeConnectionState(-1);
+		}
+		/////////////////
+		//Middle
+		else if(mlCurrentState == 0)
+		{
+			if (abChangeConnectionState) mBaseObj.ChangeConnectionState(0);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnInteractConnectionStateChange(cLuxProp@ apProp, float afT)
+	{
+		if (mBaseObj.IsInteractedWith())
+			return;
+		
+		mbInteractConnectionMovementActive = true;
+		SetOpenAmount(afT);
+	}
+    	
+	//------------------------------------------------------------
+	
+	bool OnUpdateAutoSleep()
+	{
+		if (mbAutoClose && mbClosed == false)
+			return false;		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody@ apBody, iPhysicsBody@ apCollideBody, cPhysicsContactData &in apContactData)
+	{
+		if (mbDisableBreakable) return;
+		mpWoodenBreakableComponent.OnPhysicsCollision(apBody, apCollideBody, apContactData);
+	}
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INTERACT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{
+		if(mBaseObj.GetParentType() == eParentType_StickyStuck) return false;
+
+		if(	apBody.GetMass()==0 && mbCanInteractWithStaticBody==false)// && mBaseObj.GetMap().BodyIsInDetachableStickyArea(apBody)==false) 
+		{
+			return false;
+		}
+
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{			
+		///////////////////////////////
+		//If body mass is 0, get a dynamic body
+		if(apBody.GetMass()==0 && mbCanInteractWithStaticBody || apBody is mpHandleBody)
+		{
+			@apBody = mpDoorBody;
+		}
+		
+		mBaseObj.SetSaveDataIsUpdated(true);
+
+		///////////////////////////////
+		//Check if in sticky area
+		//mBaseObj.GetMap().DetachBodyFromStickyArea(apBody); (not implemented!)
+				
+		///////////////////////////////
+		//Check if locked
+		if(mbLocked)
+		{
+			if(mfInteractSoundCount <=0)
+			{
+				Effect_Rumble_Start(0.3, 0.5);
+				mBaseObj.PlaySound("InteractLocked",msInteractLockedSound,true, true);
+				mfInteractSoundCount = 0.1f;
+			}
+
+			PlayAnimation(msHandleLockedAnimation, 0.25f);
+		}
+		else if(mbBlocked)
+		{
+			Effect_Rumble_Start(0.3, 0.5);
+			PlayAnimation(msHandleDownAnimation, 0.25f);
+		}
+		else if(apBody !is mpLockBody)
+		{
+			SetClosed(false, true);
+			PlayAnimation(msHandleDownAnimation, 0.25f);
+		}
+		mbDisableSnapClose = false; //Do not lock door when at edges!
+
+		///////////////////////////////
+		//Check if needs start speed (if close to edges
+		float fStartPushSpeed = 0;
+		if(mbBlocked==false)
+		{
+			float fAngle = mpHingeJoint.GetAngle();
+			if( cMath_Abs(fAngle-mpHingeJoint.GetMinAngle()) < cMath_ToRad(5) )
+			{
+				fStartPushSpeed = -6;
+			}
+			else if( cMath_Abs(fAngle-mpHingeJoint.GetMaxAngle()) < cMath_ToRad(5) )
+			{
+				fStartPushSpeed = 6;
+			}
+		}
+		
+	
+		///////////////////////////////
+		//Set up the slide state
+		cScript_SetGlobalArgID(0, mBaseObj.GetID()); //Object ID
+		cScript_SetGlobalArgInt(1, apBody.GetUniqueID()); //Body Id
+		cScript_SetGlobalArgVector3f(2, avFocusPos);//The grab postion
+		
+		float fMoveMaxSpeed = mfMoveMaxSpeed;
+		if (mbLocked) fMoveMaxSpeed = 0;
+		else if (mbBlocked) fMoveMaxSpeed = cMath_Min(fMoveMaxSpeed*gfSwingDoor_BlockedMoveMaxSpeedMul, gfSwingDoor_BlockedMoveMaxSpeedCeil);
+		cLux_AddDebugMessage("fMoveMaxSpeed "+fMoveMaxSpeed);
+		
+		cScript_SetGlobalArgFloat(3, fMoveMaxSpeed);
+		cScript_SetGlobalArgFloat(4, mbBlocked ? mfMoveSpeedFactor * gfSwingDoor_BlockedMoveSpeedFactorMul : mfMoveSpeedFactor);
+		cScript_SetGlobalArgFloat(5, mfMoveSlowDownFactor);
+		cScript_SetGlobalArgFloat(6, fStartPushSpeed);
+		cScript_SetGlobalArgString(7, mBaseObj.GetName());
+
+		cScript_RunGlobalFunc("State_Interact_SwingDoor", "", "SetupSwingDoor");
+		
+		///////////////////////////////
+		//Change the player state
+		cLux_GetPlayer().ChangeState(ePlayerState_SwingDoor);	
+		mbIsInteracting = true;
+		
+		///////////////////////////////
+		// Update interact connections
+		mbInteractConnectionMovementActive = false;
+		return true;
+	}
+
+	//------------------------------------------------------------
+
+	void _Global_OnAddSpeed()
+	{
+		mBaseObj.SetSaveDataIsUpdated(true);
+		
+		float fAddSpeed = cScript_GetGlobalArgFloat(0);
+
+		if(cMath_Abs(fAddSpeed) > 0.001)
+		{
+			if(mpHandleBody !is null)
+			{
+				// add random shake to the body
+				mpHandleBody.AddForce(cVector3f(0, cMath_RandRectf(-16, 16), 0));
+			}
+
+			if(mfMovingRepetitionCount <= 0)
+			{
+				mfMovingRepetitionCount = cMath_RandRectf(mvHandleMovingRepetition.x, mvHandleMovingRepetition.y);
+
+#if BUNKER_VR
+                if(msHandleMovingAnimation!="")
+#endif
+				mBaseObj.AppendAnimation(msHandleMovingAnimation, false);
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetDoorBodyID()
+	{
+		cScript_SetGlobalReturnID(mpDoorBody.GetID());
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		int lIcon = mbIsHatch ? eCrossHairState_PullDoorHatch : eCrossHairState_PullDoor;
+		
+		if (apBody is mpLockBody)
+			lIcon = eCrossHairState_PullDoorHatch;		
+		
+		return lIcon;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DOOR ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetOpenAmount()
+	{
+		SetOpenAmount(cScript_GetGlobalArgFloat(0));
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetOpenAmount(float afOpenAmount)
+	{		
+		mBaseObj.SetSaveDataIsUpdated(true);
+		
+		iPhysicsBody @pChildBody = mpHingeJoint.GetChildBody();
+		float fWantedAngle = mfMaxAngle * afOpenAmount;
+		
+		cQuaternion qRotation; qRotation.FromAngleAxis(mpHingeJoint.GetAngle()-fWantedAngle, mpHingeJoint.GetPinDir());
+		cMatrixf mtxRotation = cMath_MatrixQuaternion(qRotation);
+		cMatrixf mtxBody = pChildBody.GetLocalMatrix();
+
+		cVector3f vBodyPos = pChildBody.GetLocalPosition();
+		cVector3f vPivotOffset = mpHingeJoint.GetPivotPoint() - pChildBody.GetLocalPosition();
+
+		mtxBody.SetTranslation(vPivotOffset*-1);
+		mtxBody = cMath_MatrixMul(mtxRotation, mtxBody);
+		mtxBody.SetTranslation(mtxBody.GetTranslation() + vPivotOffset + vBodyPos);
+
+		cMatrixf mtxDelta = cMath_MatrixMul(mtxBody, cMath_MatrixInverse(pChildBody.GetWorldMatrix()));
+		
+		pChildBody.SetMatrix(mtxBody);
+		pChildBody.SetAngularVelocity(cVector3f(0));
+		pChildBody.SetLinearVelocity(cVector3f(0));
+		
+		// Set closed or not depending on how open the door is
+		bool bClosed = cMath_Abs(mpHingeJoint.GetAngle()) < cMath_ToRad(10);
+
+		if(mpHandleBody !is null)
+		{
+			mpHandleBody.SetMatrix(cMath_MatrixMul(mtxDelta, mpHandleBody.GetWorldMatrix()));
+		}
+		SetClosed(bClosed, false);
+		
+		if (bClosed) mBaseObj.ChangeConnectionState(-1);	
+	}
+	
+	//------------------------------------------------------------
+
+	void _Global_SetClosed()
+	{
+		SetClosed(cScript_GetGlobalArgBool(0), cScript_GetGlobalArgBool(1));
+	}
+	
+	void SetClosed(bool abClosed, bool abEffects)
+	{
+		if(mbClosed == abClosed) return;
+		
+		mBaseObj.SetSaveDataIsUpdated(true);
+
+		mbClosed = abClosed;
+		mBaseObj.SetIsClosedDoor(mbClosed);
+		
+		float fSpeed = mpHingeJoint.GetAngularVelocity().Length();		
+		
+		if(mbClosed)
+		{
+			if(mbBlocked)
+			{
+				if (msInteractBlockedSound != "")
+					mpHingeJoint.SetMaxLimitSound(msInteractBlockedSound, 0);
+				
+				mpHingeJoint.SetMaxAngle(cMath_ToRad(mfBlockedMaxAngle));
+				mpHingeJoint.SetStickyMinLimit(false);
+				mpHingeJoint.SetStickyMaxLimit(false);
+			}
+			else
+			{
+				if (msMaxOpenSound != "")
+					mpHingeJoint.SetMaxLimitSound("", 0);
+					
+				mpHingeJoint.SetMaxAngle(cMath_ToRad(0.0001f));
+				mpHingeJoint.SetStickyMinLimit(true);
+				mpHingeJoint.SetStickyMaxLimit(true);
+				mpDoorBody.SetMaxAngularSpeed(0.1f);
+				mpDoorBody.SetAngularDamping(0.8f);
+			}
+		}
+		else
+		{
+			if (msMaxOpenSound != "")
+				mpHingeJoint.SetMaxLimitSound(msMaxOpenSound, mfMaxOpenSoundMinSpeed);
+					
+			mpHingeJoint.SetMaxAngle(mfMaxAngle);
+			mpHingeJoint.SetStickyMinLimit(true);
+			mpHingeJoint.SetStickyMaxLimit(true);
+
+			mpDoorBody.SetMaxAngularSpeed(mfAngularLimitDefault);
+			mpDoorBody.SetAngularDamping(mfAngularDampingDefault);
+		}
+		
+		if(mpHandleJoint !is null)
+		{
+			if(mbLocked)
+			{
+				mpHandleJoint.SetMaxAngle(cMath_ToRad(5.0f));
+			}
+			else
+			{
+				mpHandleJoint.SetMaxAngle(mfMaxHandleAngle);
+			}
+		}
+
+		//Add force to body so that the door really closes.
+		mpDoorBody.AddForce(cVector3f(1,1,1));
+		
+		if(abEffects)
+		{
+			if(mbClosed)
+			{
+				cSoundEntity@ pSound = mBaseObj.PlaySound("CloseOn",msCloseOnSound,true, true);
+				if (pSound !is null) pSound.SetParam(0, fSpeed/mfMoveMaxSpeed);
+			}
+			else
+			{
+				mBaseObj.PlaySound("CloseOff",msCloseOffSound,true, true);
+			}
+		}
+	}
+
+	//-----------------------------------------------------------------------
+
+	void _Global_GetOpenAmount()
+	{
+		float fAbsAngle = cMath_Abs(mpHingeJoint.GetAngle());
+		float fOpenAmount = fAbsAngle/cMath_Abs(mfMaxAngle);
+		
+		//cLux_AddDebugMessage("Open amount : " + fOpenAmount);
+		cScript_SetGlobalReturnFloat(fOpenAmount);
+	}
+	
+	//-----------------------------------------------------------------------
+	
+	void _Global_GetDoorState()
+	{
+		cScript_SetGlobalReturnInt(GetDoorState());
+	}
+	
+	int GetDoorState()
+	{
+		int lState =0;
+
+		float fAbsAngle = cMath_Abs(mpHingeJoint.GetAngle());
+			
+		float fClosedAngle = cMath_ToRad(5);
+		float fOpenAngle = cMath_Abs(mfMaxAngle)*0.70f;
+
+		if(fAbsAngle < fClosedAngle)
+		{
+			if(lState == 1) return 0;
+			lState = -1;
+		}
+		else if(fAbsAngle >  fOpenAngle)
+		{
+			if(lState == -1) return 0;
+			lState = 1;	
+		}
+		else
+		{
+			return 0;
+		}
+
+		return lState;
+	}
+
+	//-----------------------------------------------------------------------
+
+	void _Global_SetLocked()
+	{
+		SetLocked(cScript_GetGlobalArgBool(0), cScript_GetGlobalArgBool(1));
+	}
+	
+	//------------------------------------------------------------
+
+	void _Global_SetBlocked()
+	{
+		SetBlocked(cScript_GetGlobalArgBool(0), cScript_GetGlobalArgBool(1));
+	}
+
+	//------------------------------------------------------------
+
+	void SetLocked(bool abLocked, bool abEffects)
+	{
+		if(mbLocked == abLocked) return;
+		
+		mBaseObj.SetSaveDataIsUpdated(true);
+
+		mbLocked = abLocked;
+		
+		if(mbLocked) SetClosed(true, false);
+
+		if(abEffects)
+		{
+			if(mbLocked)mBaseObj.PlaySound("LockedOn",msLockOnSound,true, true);
+			else		mBaseObj.PlaySound("LockedOff",msLockOffSound,true, true);
+		}
+
+		if(mpHandleJoint !is null)
+		{
+			if(mbLocked)
+			{
+				mpHandleJoint.SetMaxAngle(cMath_ToRad(5.0f));
+			}
+			else
+			{
+				mpHandleJoint.SetMaxAngle(mfMaxHandleAngle);
+			}
+		}
+	}
+
+	//------------------------------------------------------------
+
+	void SetBlocked(bool abBlocked, bool abEffects)
+	{
+		if(mbBlocked == abBlocked) return;
+		
+		mBaseObj.SetSaveDataIsUpdated(true);
+
+		mbBlocked = abBlocked;
+		
+		if(mbBlocked)
+		{
+			SetClosed(true, false);
+			
+			if (msInteractBlockedSound != "")
+				mpHingeJoint.SetMaxLimitSound(msInteractBlockedSound, 0);
+			
+			mpHingeJoint.SetMaxAngle(cMath_ToRad(mfBlockedMaxAngle));
+			mpHingeJoint.SetStickyMinLimit(false);
+			mpHingeJoint.SetStickyMaxLimit(false);
+		}
+
+		if(abEffects)
+		{
+			if(mbBlocked)mBaseObj.PlaySound("BlockedOn",msBlockOnSound,true, true);
+			else		mBaseObj.PlaySound("BlockedOff",msBlockOffSound,true, true);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetDisableSnapClose()
+	{
+		mbDisableSnapClose = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetLocked()
+	{
+		cScript_SetGlobalReturnBool(mbLocked);
+	}
+
+	//------------------------------------------------------------
+
+	void _Global_GetBlocked()
+	{
+		cScript_SetGlobalReturnBool(mbBlocked);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetClosed()
+	{
+		cScript_SetGlobalReturnBool(mbClosed);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OpenableByAgent()
+	{
+		cScript_SetGlobalReturnBool(mbOpenableByAgent);
+	}
+	
+	//------------------------------------------------------------
+	
+	void AddDoorBodyImpulse(float afAmount)
+	{
+		mBaseObj.SetSaveDataIsUpdated(true);
+		
+		cVector3f vHingeToBody = mpDoorBody.GetLocalPosition() - mpHingeJoint.GetPivotPoint();		
+		cVector3f vDir = cMath_Vector3Cross(vHingeToBody, mpHingeJoint.GetPinDir());		
+		mpDoorBody.AddImpulse(vDir * afAmount);
+	}
+	
+	void _Global_AddDoorBodyImpulse()
+	{
+		AddDoorBodyImpulse(cScript_GetGlobalArgFloat(0));
+	}
+
+	//------------------------------------------------------------
+	
+	void _Global_GetDoorOpenDir()
+	{
+		cVector3f vHingeToBody = mpDoorBody.GetLocalPosition() - mpHingeJoint.GetPivotPoint();
+		cVector3f vDir = cMath_Vector3Cross(vHingeToBody, mpHingeJoint.GetPinDir());
+		vDir.Normalize();
+		
+		cScript_SetGlobalReturnVector3f(vDir);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetHingeToDoorDir()
+	{
+		cVector3f vHingeToBody = mpDoorBody.GetLocalPosition() - mpHingeJoint.GetPivotPoint();
+		cScript_SetGlobalReturnVector3f(vHingeToBody);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetDoorwayOpenDir()
+	{
+		cScript_SetGlobalReturnVector3f(mvDoorwayDir);
+	}
+    
+    //------------------------------------------------------------
+    
+    void _Global_IsHatch()
+    {
+        cScript_SetGlobalReturnBool(mbIsHatch);
+    }
+	
+	//------------------------------------------------------------
+	
+	void _Global_HatchIgnorePlayerPosition()
+	{
+		cScript_SetGlobalReturnBool(mbHatchIgnorePlayerPosition);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_IsBreakable()
+    {
+        cScript_SetGlobalReturnBool(mpWoodenBreakableComponent.GetIsBreakable() && mbDisableBreakable == false);
+    }
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetAutoClose()
+	{
+		mbAutoClose = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetDisableBreakable()
+	{
+		mbDisableBreakable = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DOOR SPECIFIC UPDATES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	[nosave] iPhysicsJointHinge@ mpHingeJoint;
+	[nosave] iPhysicsBody@ mpDoorBody;
+	[nosave] int mlDoorBodyIndex;
+	[nosave] iPhysicsJointHinge@ mpHandleJoint;
+	[nosave] iPhysicsBody@ mpHandleBody;
+	[nosave] iPhysicsBody@ mpLockBody;
+		
+	//------------------------------------------------------------
+	
+    [nosave] float mfMaxAngle;
+    [nosave] float mfMaxHandleAngle;
+	[nosave] float mfBlockedMaxAngle;
+	
+	[nosave] bool mbCanInteractWithStaticBody;
+	[nosave] tString msCloseOnSound;
+	[nosave] tString msCloseOffSound;
+	[nosave] tString msLockOnSound;
+	[nosave] tString msLockOffSound;
+	[nosave] tString msInteractLockedSound;
+	[nosave] tString msBlockOnSound;
+	[nosave] tString msBlockOffSound;
+	[nosave] tString msInteractBlockedSound;
+	[nosave] tString msMaxOpenSound;
+	[nosave] float mfMaxOpenSoundMinSpeed;
+
+	[nosave] tString msHandleUpAnimation;
+	[nosave] tString msHandleDownAnimation;
+	[nosave] tString msHandleLockedAnimation;
+	[nosave] tString msHandleMovingAnimation;
+	[nosave] cVector2f mvHandleMovingRepetition;
+	
+	[nosave] float mfMoveMaxSpeed;
+	[nosave] float mfMoveSlowDownFactor;
+	[nosave] float mfMoveSpeedFactor;
+
+	[nosave] float mfAngularLimitDefault;
+	[nosave] float mfAngularDampingDefault;
+	
+	//------------------------------------------------------------
+	
+	bool mbLocked;
+	bool mbBlocked;
+	bool mbClosed;
+		
+	int mlCurrentState = 0;
+
+	bool mbDisableBreakable;
+
+	bool mbDisableSnapClose;
+	
+	bool mbAutoClose;
+	float mfAutoCloseCount;
+
+	float mfInteractSoundCount;
+	float mfMovingRepetitionCount;
+	float mfHandleUpdateCount;
+	
+	bool mbIsHatch;
+	bool mbHatchIgnorePlayerPosition;
+	bool mbOpenableByAgent;
+	
+	bool mbInteractConnectionMovementActive;
+
+	bool mbIsInteracting;
+	cUtility_JointFix mJointFix;
+	
+	tString msBreakChildEntity;
+	cVector3f mvDoorwayDir;
+	
+	tID m_idDestructionSource = tID_Invalid;
+		
+	float mfStartOpenAmount = 0;
+	
+	[volatile] iScrWoodenBreakableComponent_Interface@ mpWoodenBreakableComponent = null;
+
+	//------------------------------------------------------------
+}	

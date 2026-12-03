@@ -1,0 +1,519 @@
+#include "custom/props/Prop_Rigid.hps"
+#include "custom/player/PlayerTypes_Custom.hps"
+#include "helpers/helper_modules.hps"
+#include "helpers/helper_effects.hps"
+#include "custom/helpers/helper_modules_custom.hps"
+
+//------------------------------------------------------------
+
+const float gfFlare_BurnTime = 60.f;
+const float gfFlare_AISoundRadius = 25.f;
+const float gfFlare_AISoundEventTimeInterval = 6.f;
+const float gfFlare_BurnEventTimeInterval = 2.f;
+const float gfFlare_StoppedMaxTime = 0.5f;
+const int glFlare_AISoundPrio = 3;
+
+const tString gsFlare_BlockBodyEnt = "path_area_blocker.ent";
+cVector3f gvFlare_BlockBodySize = cVector3f(5.0f, 2.0f, 5.0f);
+
+const tString gsFlare_StartSound = "weapons/throwables/flare/ignite";
+const tString gsFlare_LoopSound = "weapons/throwables/flare/burn_loop";
+const tString gsFlare_EndSound = "weapons/throwables/flare/flare_end";
+
+//------------------------------------------------------------
+
+enum eFlareState
+{
+	eFlareState_Burn,
+	eFlareState_Spent
+}
+
+//------------------------------------------------------------
+
+class cScrPropFlare : cScrPropRigid
+{
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRWasCarried=false;
+    [nosave] float mfBVRFlareCarryAge=0.f;
+    void BunkerVRFlareThrowHint(float dt,uint64 epoch,uint side,bool success)
+    {
+        if(dt<=0.f || (mfBVRFlareCarryAge<2.f && !success))return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null)return;
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler !is null)handler.BunkerVRHintOffer(dt,epoch,side,"flare_throw",mesh.GetID(),"",cVector3f(0,.10f,0),!success,false,success);
+    }
+    void _Global_BunkerVRObservePhysicalRelease()
+    {
+        if(cLux_VR_RoundSaveProbe())BunkerVRReleaseCarriedFlare();
+    }
+    void BunkerVRReleaseCarriedFlare(float hintStep=0.f)
+    {
+        if(!mBaseObj.GetVarBool("BunkerVR_FlarePendingThrow"))return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        uint side=0;
+        uint64 frame=cLux_VR_FlareReleaseEvent(epoch,mBaseObj.GetID(),side);
+        if(cLux_VR_PhysicallyHeldEntity(epoch,mBaseObj.GetID()))
+        {
+            mfBVRFlareCarryAge+=hintStep;
+            if(cLux_VR_HandHoldsEntity(epoch,0,mBaseObj.GetID()))BunkerVRFlareThrowHint(hintStep,epoch,0,false);
+            else if(cLux_VR_HandHoldsEntity(epoch,1,mBaseObj.GetID()))BunkerVRFlareThrowHint(hintStep,epoch,1,false);
+            return;
+        }
+        if(frame==0)return;
+        if(mBaseObj.GetBodyNum()!=1)return;
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        if(body is null || body.GetMass()<=0.f)return;
+        cVector3f centre=cMath_MatrixMul(body.GetWorldMatrix(),body.GetMassCenter());
+        cVector3f velocity=cVector3f(0.f),angular=cVector3f(0.f);
+        if(!cLux_VR_HandThrowableMotion(epoch,side,frame,centre,velocity,angular))return;
+        cLuxMap@ map=cLux_GetCurrentMap();
+        if(map is null || epoch!=cLux_VR_GetEpoch())return;
+        tString name=mBaseObj.GetName();
+        body.SetLinearVelocity(velocity);body.SetAngularVelocity(angular);
+        // R37 debug 2a item 8: the releasing hand ignores the flare for 0.1 s (native ThrowProp window).
+        cLux_VR_ThrowReleaseExclude(epoch,side,body);
+        // R88l (audit: thrown flares skipped the player-capsule exclusion; native ThrowProp switches collision,
+        // characters included, off for 0.1 s): the same player-only release quarantine as bottles and drops.
+        cLux_VR_ExcludeSpawnFromPlayerCapsule(epoch,body);
+        body.SetThrownByPlayer(true);
+        mBaseObj.EnableBodyCollisionCallback();
+        mBaseObj.SetStaticPhysics(false);
+        mBaseObj.SetAllowBreakCloseToCreation(true);
+        mBaseObj.SetVarBool("BunkerVR_FlarePendingThrow",false);
+        GameStats_IncreaseEntryAmount(int(eHeroStats_FlaresThrown));
+        BunkerVRFlareThrowHint(hintStep,epoch,side,true);
+        // R88l (audit: production flare throws were silent with no haptic; the R88i sound/haptic lives only in
+        // throwable_commit's BunkerVRCommitThrowable, which the carried burning flare never reaches): a release at
+        // throw speed (VR_ReleaseCountsAsThrow, the rule every carried/dropped throwable uses) plays the event
+        // Henri's native tool_flare_throw_rarm plays at the release, at the player, and the grenade throw haptic
+        // on the releasing hand. A gentle drop gets neither.
+        if(cLux_VR_ReleaseCountsAsThrow(velocity))
+        {
+            cLux_VR_WeaponFeedback(epoch,side,3);
+            Sound_CreateAtEntity("BunkerVR_ThrowSound","weapons/throwables/flare/throw","player");
+        }
+        tString callback="void OnThrowItem(const tString &in asEntity)";
+        if(map.ScriptMethodExists(callback) && map.ScriptPrepare(callback))
+        {
+            map.SetArgString(0,name);map.ScriptExecute();
+            // This must be the final operation in OnPostUpdate: authored
+            // callbacks can replace the world or destroy this entity.
+        }
+    }
+    void BunkerVRUpdateCarriedBlocker()
+    {
+        if(!mbBunkerVRWasCarried && !cLux_VR_MotionControlsActive() && !cLux_VR_RoundSaveProbe())return;
+        bool held=cLux_VR_PhysicallyHeldEntity(cLux_VR_GetEpoch(),mBaseObj.GetID());
+        // Private automation supplies eligibility only; it does not stand in
+        // for a successful controller-driven physical acquisition.
+        if(cLux_VR_RoundSaveProbe() && cScript_GetGlobalVarBool("BVR_FlareCarryProbe") &&
+            !cScript_GetGlobalVarBool("BVR_FlareCarryReleased") &&
+            mBaseObj.GetName()==cScript_GetGlobalVarString("BVR_FlareEffectsName"))held=true;
+        if(!held && !mbBunkerVRWasCarried)return;
+        bool released=mbBunkerVRWasCarried && !held;
+        mbBunkerVRWasCarried=held;
+        if(mState!=eFlareState_Burn)return;
+        iPhysicsBody@ body=cLux_ID_Body(m_idBlockerBody);
+        iLuxEntity@ blocker=body is null?null:cLux_GetBodyEntity(body);
+        if(released)
+        {
+            // Let the native stopped test create its next blocker after the
+            // released flare lands, instead of leaving the carried one behind.
+            @body=null;
+            if(blocker !is null)cLux_GetCurrentMap().DestroyEntity(blocker);
+            m_idBlockerBody=tID_Invalid;mfStoppedCount=0.f;mvPrevPos=mBaseObj.GetPosition();
+            return;
+        }
+        if(blocker is null)return;
+        cMatrixf pose=blocker.GetMatrix();
+        cVector3f position=mBaseObj.GetPosition();
+        if((pose.GetTranslation()-position).SqrLength()<.00000001f)return;
+        // Retain native5x2x5 scale and the registered full body ID.
+        pose.SetTranslation(position);blocker.SetMatrix(pose);
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// INIT
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void Init()
+	{
+		cScrPropRigid::Init();
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld@ apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		cScrPropRigid::SetupAfterLoad(apWorld, apVars, apInstanceVars);
+		
+		mBaseObj.SetAutoSleep(false);
+		mBaseObj.GetMeshEntity().SetRenderFlagBit(eRenderableFlag_ShadowCaster, false);
+		
+		///////////////////
+		// Setup spot transforms
+		int lSpotId = 0;
+		for (int i = 0; i < mBaseObj.GetLightNum(); ++i)
+		{
+			cLightSpot@ pSpot = cast<cLightSpot@>(mBaseObj.GetLight(i));
+			if (pSpot is null) continue;
+
+			m_mtxSpotTransformOnLoad[lSpotId] = pSpot.GetLocalMatrix();
+			++lSpotId;
+		}
+
+		//////////
+		// Preloading
+		Entity_Preload(gsFlare_BlockBodyEnt);
+	}	
+
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// GENERAL
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void OnMapEnter()
+	{
+		if (mBaseObj.IsActive())
+		{
+			mfStateCount += MapTransfer_GetTimeElapsed(mlTimeStamp);
+
+			/////////////////
+			// Done burning?
+			if (mfStateCount >= gfFlare_BurnTime)
+			{
+				/////////////////
+				// Setup vars
+				mfStateCount = 0.f;
+				mState = eFlareState_Spent;
+				
+				mBaseObj.SetAutoSleep(true);
+				mBaseObj.GetMeshEntity().SetRenderFlagBit(eRenderableFlag_ShadowCaster, true);
+								
+				/////////////////
+				// Stop effects
+				mBaseObj.SetEffectsActive(false, true);
+				
+				//////////////////
+				// Remove blocker
+				if (m_idBlockerBody != tID_Invalid)
+				{
+					iPhysicsBody@ pBody = cLux_ID_Body(m_idBlockerBody);
+					iLuxEntity@ pEnt = pBody !is null ? cLux_GetBodyEntity(pBody) : null;
+					
+					if (pBody !is null && pEnt !is null)
+					{
+						cLux_GetCurrentMap().DestroyEntity(pEnt);
+						m_idBlockerBody = tID_Invalid;
+					}
+				}
+			}
+		}
+	}
+
+	void OnMapLeave()
+	{
+		mlTimeStamp = MapTransfer_GetTimeStamp();
+		m_idLoopSound = tID_Invalid;
+	}
+
+	//------------------------------------------------------------
+	
+	void OnUpdate(float afTimeStep)
+	{
+		//////////////////
+		// Time
+		float fPrevStateCount = mfStateCount;
+		mfStateCount += afTimeStep;
+		
+		/////////////////
+		// Burn
+		if (mState == eFlareState_Burn)
+		{
+			/////////////////
+			// Update loop sound
+			if (mfStateCount < gfFlare_BurnTime - 2.f)
+			{
+				cSoundEntity@ pLoopSound = cLux_ID_SoundEntity(m_idLoopSound);
+				if (pLoopSound is null)
+				{
+					@pLoopSound = mBaseObj.PlaySound("Sound_FlareLoop", gsFlare_LoopSound, true, false);
+					if (pLoopSound !is null) 
+						m_idLoopSound = pLoopSound.GetID();
+				}
+				else
+				{
+					pLoopSound.SetWorldPosition(mBaseObj.GetPosition());
+				}	
+			}		
+
+			/////////////////
+			// AI sound event
+			mfAISoundEventCount += afTimeStep;
+			if (mfAISoundEventCount >= gfFlare_AISoundEventTimeInterval)
+			{
+				mfAISoundEventCount = 0.f;
+				
+				iPhysicsBody@ pBody = mBaseObj.GetMainBody();
+				if (pBody !is null)
+				{
+					mBaseObj.GetMap().BroadcastSoundHeardEvent("Flare", mBaseObj.GetPosition(), gfFlare_AISoundRadius, glFlare_AISoundPrio, 
+																false, pBody.GetThrownByPlayer(), pBody.GetID());
+				}
+			}
+			
+			/////////////////
+			// Play end sound
+			float fPlayEndSoundTime = gfFlare_BurnTime - 2.f;
+			if (mfStateCount > fPlayEndSoundTime && fPrevStateCount < fPlayEndSoundTime)
+			{
+				cSoundEntity@ pLoop = cLux_ID_SoundEntity(m_idLoopSound);
+				if (pLoop !is null) pLoop.FadeOut(2.0f);
+				
+				mBaseObj.PlaySound("Sound_FlareStop", gsFlare_EndSound, true, true);
+			}
+			
+			////////////////////
+			// Send event
+			mfBurnEventCount += afTimeStep;
+			if (mfBurnEventCount > gfFlare_BurnEventTimeInterval)
+			{
+				mfBurnEventCount = 0;
+		
+				//////////////
+				// Broadcast message
+				array<iLuxEntity@> vAgents;
+				cLux_GetCurrentMap().GetEntityArray("*", eLuxEntityType_Agent, "", vAgents);
+				
+				for (int i = 0; i < vAgents.size(); ++i)
+				{
+					cLuxAgent@ pAgent = cLux_ToAgent(vAgents[i]);
+					if (pAgent is null) continue;
+					
+					pAgent.BroadcastMessage(eCustomEntityMessage_FlareBurning, null, mBaseObj.GetPosition(), -1);
+				}
+			}
+			
+			///////////////////
+			// Check if stopped
+			if (mfStoppedCount < gfFlare_StoppedMaxTime)
+			{
+				cVector3f vCurrPos = mBaseObj.GetPosition();
+				if (cMath_Vector3Dist(mvPrevPos, vCurrPos) > 0.05)
+				{
+					mvPrevPos = vCurrPos;
+					mfStoppedCount = 0;
+				}
+				else
+				{
+					mfStoppedCount += afTimeStep;
+					
+					/////////////////////////
+					// Add a blocker body
+					if (mfStoppedCount >= gfFlare_StoppedMaxTime)
+					{
+						cLuxMap@ pMap = cLux_GetCurrentMap();
+						if (pMap is null) return;
+						
+						///////////////////
+						// Create blocker
+						pMap.CreateEntity(mBaseObj.GetName() + "_PathBlocker", gsFlare_BlockBodyEnt, cMatrixf_Identity, cVector3f(1.f));
+						iLuxEntity@ pEnt = pMap.GetLatestEntity();
+						if (pEnt is null) return;
+						
+						pEnt.SetVarBool("IsFlareBlocker", true);
+						
+						cMatrixf mtxNew = cMath_MatrixScale(gvFlare_BlockBodySize);
+						mtxNew.SetTranslation(vCurrPos);
+						pEnt.SetMatrix(mtxNew);
+						
+						///////////////////
+						// Add to blackboard
+						m_idBlockerBody = pEnt.GetMainBody().GetID();
+						Blackboard_AddDamageAreaBody(m_idBlockerBody);
+					}
+				}
+			}
+			
+			/////////////////
+			// Update damage
+			mfIgniteCount -= afTimeStep;
+			if (mfIgniteCount < 0)
+			{
+				cBoundingVolume@ pBV = mBaseObj.GetMainBody().GetBoundingVolume();
+				
+				cVector3f vPos = mBaseObj.GetPosition();
+				cVector3f vMin = vPos - cVector3f(0.4f);
+				cVector3f vMax = vPos + cVector3f(0.4f);
+				vMin.y = pBV.GetMin().y - 0.1f;
+				vMax.y = pBV.GetMax().y + 0.1f;
+				
+				array<iPhysicsBody@> vBodies;
+				cLux_GetCurrentMap().GetPhysicsWorld().GetBodiesInAABB(vMin, vMax, false, false, vBodies);
+				for (uint i = 0; i < vBodies.length(); i++)
+				{
+					iPhysicsBody@ pBody = vBodies[i];
+					
+					//////////////////////////
+					// Check if body should trigger the trap
+					if (pBody.IsActive()==false) continue;
+					
+					iLuxEntity@ pCollidingEnt = cLux_GetBodyEntity(pBody);
+					
+					if (pCollidingEnt !is null && pCollidingEnt.GetEntityType() != eLuxEntityType_Agent)
+					{
+						int lDamageInstance = cLux_GetCurrentMap().GetNewAttackInstanceID();
+						pCollidingEnt.GiveDamage(pBody, mBaseObj.GetPosition(), mBaseObj.GetPosition(), eDamageType_Spark, 0, 1, 0, 0, mBaseObj.GetID(), lDamageInstance);
+					}
+				}
+				
+				mfIgniteCount = cMath_RandRectf(0.1, 0.2);
+			}
+			
+			/////////////////
+			// Done burning?
+			if (mfStateCount >= gfFlare_BurnTime)
+			{
+				/////////////////
+				// Setup vars
+				mfStateCount = 0.f;
+				mState = eFlareState_Spent;
+				
+				mBaseObj.SetAutoSleep(true);
+				mBaseObj.GetMeshEntity().SetRenderFlagBit(eRenderableFlag_ShadowCaster, true);
+								
+				/////////////////
+				// Stop effects
+				mBaseObj.SetEffectsActive(false, true);
+				
+				//////////////////
+				// Remove blocker
+				if (m_idBlockerBody != tID_Invalid)
+				{
+					iPhysicsBody@ pBody = cLux_ID_Body(m_idBlockerBody);
+					iLuxEntity@ pEnt = pBody !is null ? cLux_GetBodyEntity(pBody) : null;
+					
+					if (pBody !is null && pEnt !is null)
+					{
+						cLux_GetCurrentMap().DestroyEntity(pEnt);
+						m_idBlockerBody = tID_Invalid;
+					}
+				}
+			}
+		}
+		
+		/////////////////
+		// Spent
+		/*else if (mState == eFlareState_Spent)
+		{
+			
+		}*/
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRUpdateCarriedBlocker();
+#endif
+		/////////////
+		// Lock spot rotations
+		cMatrixf mtxTransform = mBaseObj.GetMatrix();
+		mtxTransform.SetRotation(cMatrixf_Identity);		
+		
+		int lSpotId = 0;
+		for (int i = 0; i < mBaseObj.GetLightNum(); ++i)
+		{
+			cLightSpot@ pSpot = cast<cLightSpot@>(mBaseObj.GetLight(i));
+			if (pSpot is null) continue;
+			
+			cMatrixf mtxNew = cMath_MatrixMul(mtxTransform, m_mtxSpotTransformOnLoad[lSpotId]);
+			pSpot.SetWorldMatrix(mtxNew);
+			++lSpotId;
+		}
+#if BUNKER_VR
+        BunkerVRReleaseCarriedFlare(afTimeStep);
+#endif
+	}
+		
+	//------------------------------------------------------------
+	
+	void _Global_ForceSpent()
+	{
+		/////////////////
+		// Setup vars
+		mfStateCount = 0.f;
+		mState = eFlareState_Spent;
+		
+		mBaseObj.SetAutoSleep(true);
+		mBaseObj.GetMeshEntity().SetRenderFlagBit(eRenderableFlag_ShadowCaster, true);
+						
+		/////////////////
+		// Stop effects
+		mBaseObj.SetEffectsActive(false, true);
+		
+		//////////////////
+		// Remove blocker
+		if (m_idBlockerBody != tID_Invalid)
+		{
+			iPhysicsBody@ pBody = cLux_ID_Body(m_idBlockerBody);
+			iLuxEntity@ pEnt = pBody !is null ? cLux_GetBodyEntity(pBody) : null;
+			
+			if (pBody !is null && pEnt !is null)
+			{
+				cLux_GetCurrentMap().DestroyEntity(pEnt);
+				m_idBlockerBody = tID_Invalid;
+			}
+		}
+		
+		/////////////////
+		// Play end sound
+		float fPlayEndSoundTime = gfFlare_BurnTime - 2.f;
+		cSoundEntity@ pLoop = cLux_ID_SoundEntity(m_idLoopSound);
+		if (pLoop !is null) pLoop.FadeOut(2.0f);
+		mBaseObj.PlaySound("Sound_FlareStop", gsFlare_EndSound, true, true);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// PROPERTIES
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	float mfStateCount = 0.f;
+	float mfAISoundEventCount = gfFlare_AISoundEventTimeInterval - 1.f;
+	eFlareState mState = eFlareState_Burn;
+	
+	float mfBurnEventCount = 0;
+	float mfIgniteCount = 0;
+	
+	cVector3f mvPrevPos = 0;
+	float mfStoppedCount = 0;
+	tID m_idBlockerBody;
+	
+	tID m_idLoopSound;
+	cMatrixf[] m_mtxSpotTransformOnLoad = { cMatrixf_Identity, cMatrixf_Identity, cMatrixf_Identity };
+	int mlTimeStamp = 0;
+	
+	//------------------------------------------------------------
+}

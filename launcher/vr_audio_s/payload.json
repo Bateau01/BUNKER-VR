@@ -1,0 +1,31 @@
+{
+  "reference": "<USERPROFILE>\\.codex\\visualizations\\2026\\09\\10\\01a08a5d-ef11-7e72-946a-520c0112c85c\\SOMA_VR_NATIVE_INPUT\\build\\jl-source-export\\SOMA-VR-1.1.1-S26JL",
+  "adapter_source": "reference\\soma-audio-1.1.1\\audio_s.c",
+  "files": [
+    {
+      "path": "runtime/vr_audio_s/hpl3vr_audio_s.dll",
+      "sha256": "b5a0013c9b299e74f4220733450e0237bd246cbb5d9d5359e2c1cea0f30dd4d2",
+      "bytes": 179200
+    },
+    {
+      "path": "runtime/vr_audio_s/phonon.dll",
+      "sha256": "ca3dbc01dbc24492717011e80f6a51404ca143ae344ca660971d2c983f1e058d",
+      "bytes": 52950168
+    },
+    {
+      "path": "runtime/vr_audio_s/ATTRIBUTION.txt",
+      "sha256": "f28f3eb548f839917b8a64d680916311d94fc59975acc58581cdc5983cb2bde8",
+      "bytes": 479
+    },
+    {
+      "path": "runtime/vr_audio_s/LICENSE-SteamAudio.md",
+      "sha256": "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+      "bytes": 11560
+    },
+    {
+      "path": "runtime/vr_audio_s/THIRDPARTY-SteamAudio.md",
+      "sha256": "a95e143e7d2466e82a28d6680c7287d9fc7d772136c323ab538a6d24472e70f0",
+      "bytes": 36284
+    }
+  ]
+}

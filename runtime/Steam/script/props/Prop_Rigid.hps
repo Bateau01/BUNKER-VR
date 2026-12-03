@@ -1,0 +1,285 @@
+#include "interfaces/Prop_Interface.hps"
+#include "base/Player_Types.hps"
+#include "helpers/helper_components_custom.hps"
+
+
+class cScrPropRigid : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRSpentCase = false;
+    [nosave] bool mbBunkerVRCaseSoundPlayed = false;
+    [nosave] float mfBunkerVRCaseAge = 0.f;
+    [nosave] tString msBunkerVRCaseSound = "";
+    [nosave] bool mbBunkerVRCaseOriginSet = false;
+    [nosave] cVector3f mvBunkerVRCaseOrigin = cVector3f(0.f);
+    void OnUpdate(float afTimeStep)
+    {
+        if(!mbBunkerVRSpentCase || mbBunkerVRCaseSoundPlayed ||
+            !mBaseObj.GetVarBool("BunkerVR_CosmeticEjection"))return;
+        iPhysicsBody@ vrBody=mBaseObj.GetMainBody();
+        if(!mbBunkerVRCaseOriginSet && vrBody !is null)
+        {
+            // R88i sound audit (casing sound under the floor): the cosmetic case keeps no collision and falls
+            // through the floor; a sound attached to it followed it below the floor. Native plays empty_shells as
+            // an animation PlaySound event on the gun entity (revolver_*.ent bullet_drop_1/2, no DestSocket), so
+            // the cue stays at the ejection point beside the gun.
+            mvBunkerVRCaseOrigin=vrBody.GetWorldMatrix().GetTranslation();mbBunkerVRCaseOriginSet=true;
+        }
+        mfBunkerVRCaseAge+=afTimeStep;
+        if(mfBunkerVRCaseAge<.2f)return;
+        // R88i (audit: tipping out six spent rounds played six simultaneous "empty shells" recordings, each already
+        // a multi-shell clatter). Native unload (player_bunker.ent revolver reload clip) plays empty_shells twice,
+        // bullet_drop_1 at 2.217 s and bullet_drop_2 at 2.4 s: the first case of a batch plays the first cue, a
+        // second case of the same batch the second cue 183 ms later, and further cases none.
+        int nowMs=int(cSystem_GetApplicationTime() & 0x7fffffff);
+        int lastMs=cScript_GetGlobalVarInt("BVR_CaseSoundMs");
+        if(lastMs!=0 && nowMs>=lastMs && nowMs-lastMs<450)
+        {
+            if(cScript_GetGlobalVarInt("BVR_CaseSound2Ms")==lastMs){mbBunkerVRCaseSoundPlayed=true;return;}
+            if(nowMs-lastMs<183)return;   // wait for the native second-cue offset
+            cScript_SetGlobalVarInt("BVR_CaseSound2Ms",lastMs);
+        }
+        else cScript_SetGlobalVarInt("BVR_CaseSoundMs",nowMs==0?1:nowMs);
+        mbBunkerVRCaseSoundPlayed=true;
+        // Animation-style audio cue, not a physical floor impact. These
+        // sound events have no AI reaction rule; do not broadcast AI noise.
+        cLuxMap@ vrMap=mBaseObj.GetMap();
+        cSoundEntity@ sound=null;
+        if(vrMap !is null && mbBunkerVRCaseOriginSet)
+            @sound=vrMap.GetWorld().CreateSoundEntity("BunkerVR_CaseEjection",msBunkerVRCaseSound,true);
+        if(sound !is null)sound.SetWorldPosition(mvBunkerVRCaseOrigin);
+        if(cLux_VR_RoundSaveProbe())LogNewLine("BUNKER_VR_COSMETIC_SOUND615 "+mBaseObj.GetName()+" CREATED "+(sound !is null));
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	
+	void Init()
+	{
+		mbCanInteractWithoutCallback = false;
+		mbCanInteractOnlyWithMainBody = false;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		mbCanInteractOnlyWithMainBody = apVars.GetVarBool("InteractOnlyWithMainBody", false);
+		mCustomInteractIcon = PlayerTypes_StringToCrossHairState(apInstanceVars.GetVarString("CustomInteractIcon", "None"));
+		mbCanInteractWithoutCallback = apInstanceVars.GetVarBool("CanInteractWithoutCallback",false);
+		msOnBreakDeactivateEnts = apInstanceVars.GetVarString("OnBreakDeactivateEnts", "");
+		
+		/////////////
+		// Wooden Breakable
+		@mpWoodenBreakableComponent = UserComponent_WoodenBreakableComponent_Create(mBaseObj);
+		mpWoodenBreakableComponent.SetMainBody(mBaseObj.GetMainBody());
+		mpWoodenBreakableComponent.SetupAfterLoad(apWorld, apVars, apInstanceVars);
+#if BUNKER_VR
+        tString vrFile=mBaseObj.GetFileName();
+        mbBunkerVRSpentCase=vrFile=="entities/bunker_vr/ammunition/revolver_spent.ent" ||
+            vrFile=="entities/bunker_vr/ammunition/shotgun_spent.ent";
+        if(mbBunkerVRSpentCase)
+        {
+            msBunkerVRCaseSound=vrFile=="entities/bunker_vr/ammunition/revolver_spent.ent"?
+                "weapons/revolver/empty_shells":"weapons/shotgun/empty_shells";
+            mBaseObj.SetScriptableIsSaved(false);mBaseObj.SetInteractionDisabled(true);
+            mBaseObj.SetScriptCollisionCallbackActive(false);
+            iPhysicsBody@ vrBody=mBaseObj.GetMainBody();
+            if(vrBody !is null){vrBody.SetScriptableIsSaved(false);vrBody.SetCollide(false);vrBody.SetGravity(false);}
+            if(mBaseObj.GetMeshEntity() !is null)mBaseObj.GetMeshEntity().SetVisible(false);
+        }
+
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	/*void OnUpdate(float afTimeStep)
+	{
+		//mClimbHelper.Update(afTimeStep, mBaseObj.GetMainBody());
+	}*/
+	
+	//------------------------------------------------------------
+	
+	/*void OnPostUpdate(float afTimeStep)
+	{
+		//mClimbHelper.PostUpdate(afTimeStep);
+	}*/
+	
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+		mpWoodenBreakableComponent.ResetProperties();
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+		mpWoodenBreakableComponent.BeforeEntityDestruction();
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/*bool OnUpdateAutoSleep()
+	{
+		return true;
+	}*/
+		
+	//------------------------------------------------------------
+	
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(iPhysicsBody@ apBodyHit, const cVector3f&in avOrigin, const cVector3f&in avHitPos, cLuxDamageProperties@ apDamageProps)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+		mpWoodenBreakableComponent.OnHealthChange();
+		
+		///////////////////////
+		// Deactiavte entities
+		if (mBaseObj.GetHealth() <= 0.f && 
+			msOnBreakDeactivateEnts != "")
+		{
+			array<tString> vEntNames;
+			cString_GetStringVec(msOnBreakDeactivateEnts, vEntNames, ", ");
+			
+			for (int i=0; i<vEntNames.size(); i++)
+			{
+				Entity_SetActive(vEntNames[i], false);
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody @apBody, iPhysicsBody @apCollideBody, cPhysicsContactData&in apContactData)
+	{
+		mpWoodenBreakableComponent.OnPhysicsCollision(apBody, apCollideBody, apContactData);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{
+		if (mbCanInteractOnlyWithMainBody && apBody !is mBaseObj.GetMainBody())							return false;
+		if (mBaseObj.HasPlayerInteractCallback() == false && mbCanInteractWithoutCallback == false)		return false;
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{
+		return mBaseObj.HasPlayerInteractCallback() || mbCanInteractWithoutCallback;
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		if(mBaseObj.HasPlayerInteractCallback() || mbCanInteractWithoutCallback)
+			return mCustomInteractIcon;
+		return eCrossHairState_Default;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// SPECIFIC ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetCustomInteractIcon()
+	{
+		mCustomInteractIcon = eCrossHairState(cScript_GetGlobalArgInt(0));
+	}
+			
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	[nosave] tString msOnBreakDeactivateEnts;
+	[nosave] bool mbCanInteractOnlyWithMainBody;
+	eCrossHairState mCustomInteractIcon;	
+	bool mbCanInteractWithoutCallback;
+	
+	[volatile] iScrWoodenBreakableComponent_Interface@ mpWoodenBreakableComponent = null;
+	
+	//------------------------------------------------------------
+}	

@@ -1,0 +1,2125 @@
+#include "custom/props/Prop_Weapon_Base.hps"
+#include "custom/helpers/helper_items.hps"
+
+//------------------------------------------------------------
+
+const float gfGun_CylinderRotationStep = cMath_ToRad(60.f);
+const tString gsGun_ReloadBulletMesh = "Bullet_006";
+
+//------------------------------------------------------------
+
+enum eBulletChamberState
+{
+	eBulletChamberState_Empty,
+	eBulletChamberState_Unspent,
+	eBulletChamberState_Spent
+}
+
+//------------------------------------------------------------
+
+class cBulletChamber
+{
+	tString msMeshName = "";
+	tString msBoneName = "";
+	cMatrixf mtxDefaultLocalTransform = cMatrixf_Identity;
+	eBulletChamberState mState = eBulletChamberState_Empty;
+}
+
+//------------------------------------------------------------
+
+class cScrPropGun : cScrPropWeapon_Base
+{
+#if BUNKER_VR
+
+    [nosave] uint mlBunkerVRMechanicalSoundProbeCount = 0;
+    [nosave] bool mbBunkerVRMechanicalSoundProbeOK = true;
+    [nosave] uint mlBunkerVRMechanicalSoundLogs = 0;
+    void BunkerVRMechanicalSound(const tString &in event)
+    {
+        // Native world owns and retires this attached one-shot. Never retain
+        // the returned sound pointer beyond this call or across map changes.
+        bool played=false;
+        if(event=="weapons/shotgun/ammo_check_start" || event=="weapons/shotgun/ammo_check_end")
+        {
+            tString phase=event=="weapons/shotgun/ammo_check_start"?"start":"end";
+            tString clip="check_"+phase+"_"+cMath_RandRectl(1,4);
+            cSoundEntry@ sound=cSound_PlayGuiStream("bunker_vr/shotgun/"+clip+".wav",false,.7f,cVector3f(0),eSoundEntryType_World);
+            played=sound !is null;
+        }
+        else
+        {
+            cSoundEntity@ sound=mBaseObj.PlaySound("BunkerVR_Mechanical",event,true,true);
+            played=sound !is null;
+        }
+        // R37 U3 row 15: bounded record of every mechanical sound played (the 1421 log could
+        // not say which pump sounds a rack played). 160 lines per weapon entity per session.
+        if(mlBunkerVRMechanicalSoundLogs<160)
+        {
+            ++mlBunkerVRMechanicalSoundLogs;
+            LogNewLine("BunkerVR mechanical sound: "+event+" entity="+mBaseObj.GetName()+" played="+played);
+        }
+        if (cLux_VR_RoundSaveProbe())
+        {
+            ++mlBunkerVRMechanicalSoundProbeCount;
+            mbBunkerVRMechanicalSoundProbeOK = played && mbBunkerVRMechanicalSoundProbeOK;
+        }
+    }
+    bool BunkerVRControlsThisWeapon()
+    {
+        return cLux_VR_MotionControlsActive() &&
+            Item_GetHeldType(eItemHandlerHand_Right) == "Gun" &&
+            Item_GetHeldEntity(eItemHandlerHand_Right) == mBaseObj.GetName();
+    }
+    bool BunkerVRHeldForInsertion()
+    {
+        return cLux_VR_InteractionEnabled() && BunkerVRControlsThisWeapon();
+    }
+    bool BunkerVRManualWeaponAllowed()
+    {
+        if(!BunkerVRHeldForInsertion() || cLux_GetGamePaused() || !Player_GetCanEquipItems() || Player_GetUnderwater() ||
+           Item_GetHeldState(eItemHandlerHand_Right)!=3)return false;
+        int state=cLux_GetPlayer().GetCurrentStateId();
+        if(state!=ePlayerState_Normal && state!=ePlayerState_Custom_UsingGun_Aim)return false;
+        uint64 epoch=cLux_VR_GetEpoch();tID id=mBaseObj.GetID();
+        // Original read-only reload-state permission/animation query, also
+        // used by native normal-state check-ammo. No native animation starts.
+        bool permitted=Player_CanCheckGunAmmo("Gun");
+        return permitted && epoch==cLux_VR_GetEpoch() && cLux_ID_Prop(id) is mBaseObj;
+    }
+    // 1134 reload redesign: after the native load commit, a graphics-only
+    // cartridge (no entity, script, body or inventory) travels along the live
+    // socket axis from where it was captured to seated (revolver) or into the
+    // magazine (shotgun) over 0.18 s. The revolver's loaded chamber stays
+    // hidden under it, and the native ReloadEnd cylinder step follows the
+    // travel. Old-world meshes are dropped, never queried or destroyed.
+    [nosave] cMeshEntity@ mBunkerVRSeatMesh=null;
+    [nosave] tID mBunkerVRSeatID=tID_Invalid;
+    [nosave] uint64 mlBunkerVRSeatEpoch=0;
+    [nosave] uint mlBunkerVRSeatStart=0;
+    [nosave] float mfBunkerVRSeatTime=-1.f,mfBunkerVRSeatFrom=0.f,mfBunkerVRSeatTo=0.f;
+    [nosave] int mlBunkerVRSeatChamber=-1;
+    bool BunkerVRSeatTarget(cMeshEntity@ mesh,cMatrixf &out target)
+    {
+        target=cMatrixf_Identity;
+        if(mesh is null)return false;
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        if(mlBunkerVRSeatChamber<0 || mlBunkerVRSeatChamber>=int(mvBulletChambers.length()))return false;
+        cBoneState@ bone=mesh.GetBoneStateFromName(mvBulletChambers[mlBunkerVRSeatChamber].msBoneName);
+        return bone !is null && cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(),target);
+    }
+    void BunkerVRSeatVisualEnd()
+    {
+        bool live=mlBunkerVRSeatEpoch==cLux_VR_GetEpoch();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        if(live && map !is null && mBunkerVRSeatMesh !is null && cLux_ID_MeshEntity(mBunkerVRSeatID) is mBunkerVRSeatMesh)
+            map.GetWorld().DestroyMeshEntity(mBunkerVRSeatMesh);
+        @mBunkerVRSeatMesh=null;mBunkerVRSeatID=tID_Invalid;mlBunkerVRSeatEpoch=0;
+        bool played=mfBunkerVRSeatTime>=0.f;
+        mfBunkerVRSeatTime=-1.f;
+        int chamber=mlBunkerVRSeatChamber;mlBunkerVRSeatChamber=-1;
+        if(!played || !live)return;
+        UpdateBulletVisibility();
+        // Native ReloadEnd: step until the top chamber is not a live round.
+        if(chamber>=0 && GetCurrentChamberId()==chamber)
+        {
+            for(uint i=0;i<mvBulletChambers.length();++i)
+            {
+                RotateCylinder(true,true);
+                if(mvBulletChambers[GetCurrentChamberId()].mState!=eBulletChamberState_Unspent)break;
+            }
+            Save();
+        }
+    }
+    void BunkerVRSeatVisualBegin(int chamber,float from,float to)
+    {
+        BunkerVRSeatVisualEnd();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        cMeshEntity@ gun=mBaseObj.GetMeshEntity();
+        cMatrixf target=cMatrixf_Identity;
+        mlBunkerVRSeatChamber=chamber;mfBunkerVRSeatTime=0.f;mfBunkerVRSeatFrom=from;mfBunkerVRSeatTo=to;
+        mlBunkerVRSeatStart=cSystem_GetApplicationTime();mlBunkerVRSeatEpoch=cLux_VR_GetEpoch();
+        if(map is null || !BunkerVRSeatTarget(gun,target))return;
+        cMesh@ round=cResources_CreateMesh("entities/bunker_vr/ammunition/revolver_live.msh");
+        if(round is null)return;
+        cMeshEntity@ entity=map.GetWorld().CreateMeshEntity("BunkerVR_Seat_"+mlBunkerVRSeatEpoch+"_"+mBaseObj.GetName(),round,false);
+        if(entity is null){cResources_DestroyMesh(round);return;}
+        entity.SetIsOccluder(false);
+        entity.SetRenderFlagBit(eRenderableFlag_VisibleInReflection,false);
+        @mBunkerVRSeatMesh=entity;mBunkerVRSeatID=entity.GetID();
+        BunkerVRSeatVisualStep(gun);
+    }
+    void BunkerVRSeatVisualStep(cMeshEntity@ mesh)
+    {
+        if(mfBunkerVRSeatTime<0.f)return;
+        if(mlBunkerVRSeatEpoch!=cLux_VR_GetEpoch())
+        {@mBunkerVRSeatMesh=null;mBunkerVRSeatID=tID_Invalid;mfBunkerVRSeatTime=-1.f;mlBunkerVRSeatChamber=-1;return;}
+        cMatrixf target=cMatrixf_Identity;
+        if(!BunkerVRControlsThisWeapon() || !BunkerVRSeatTarget(mesh,target)){BunkerVRSeatVisualEnd();return;}
+        mfBunkerVRSeatTime=float(cSystem_GetApplicationTime()-mlBunkerVRSeatStart)*.001f;
+        float t=cMath_Clamp(mfBunkerVRSeatTime/.18f,0.f,1.f);
+        float eased=t*(2.f-t);
+        float base=mfBunkerVRSeatFrom+(mfBunkerVRSeatTo-mfBunkerVRSeatFrom)*eased;
+        cMatrixf pose=target;pose.SetTranslation(cMath_MatrixMul(target,cVector3f(base,0,0)));
+        if(mBunkerVRSeatMesh !is null && cLux_ID_MeshEntity(mBunkerVRSeatID) is mBunkerVRSeatMesh)
+        {
+            mBunkerVRSeatMesh.SetWorldMatrix(pose);
+            // R37 U1 row 17: drawn on the gun as drawn (held render shift) on every render.
+            if(mlBunkerVRSeatChamber<0 || mlBunkerVRSeatChamber>=int(mvBulletChambers.length()) || mesh is null ||
+               !cLux_VR_LatchHeldBoneDisplay(cLux_VR_GetEpoch(),0,mBunkerVRSeatID,mesh.GetID(),mvBulletChambers[mlBunkerVRSeatChamber].msBoneName))
+                cLux_VR_LatchHeldDisplay(cLux_VR_GetEpoch(),0,mBunkerVRSeatID);
+        }
+        if(mlBunkerVRSeatChamber>=0 && mlBunkerVRSeatChamber<int(mvBulletChambers.length()) && mesh !is null)
+        {
+            cSubMeshEntity@ loaded=mesh.GetSubMeshEntityName(mvBulletChambers[mlBunkerVRSeatChamber].msMeshName);
+            if(loaded !is null)loaded.SetVisible(t>=1.f);
+        }
+        if(t>=1.f)BunkerVRSeatVisualEnd();
+    }
+
+    bool BunkerVRUpdateRoundContact(cMeshEntity@ mesh)
+    {
+        uint64 epoch=cLux_VR_GetEpoch();tID gun=mBaseObj.GetID();
+        if(!BunkerVRControlsThisWeapon() || mesh is null)
+        {cLux_VR_ClearRevolverRoundContact(epoch,gun);return false;}
+        cLuxMap@ map=mBaseObj.GetMap();
+        cBoneState@ bone=mesh.GetBoneStateFromName("j_cylinder");
+        cMatrixf cylinder=cMatrixf_Identity;
+        // OnAfterAnimationUpdate already applied the native cylinder/bones.
+        // The host obtains the current owned round; no script-selected body.
+        if(map is null || bone is null || !cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(),cylinder))
+        {cLux_VR_ClearRevolverRoundContact(epoch,gun);return false;}
+        if(mvBulletChambers.length()!=6)
+        {cLux_VR_ClearRevolverRoundContact(epoch,gun);return false;}
+        if(!cLux_VR_UpdateRevolverRoundContact(epoch,map.GetPhysicsWorld(),gun,cylinder))return false;
+        bool complete=true;
+        for(uint chamber=0;chamber<mvBulletChambers.length() && chamber<6;++chamber)
+        {
+            cBoneState@ seated=mesh.GetBoneStateFromName(mvBulletChambers[chamber].msBoneName);
+            cMatrixf pose=cMatrixf_Identity;
+            bool valid=seated !is null && cLux_VR_WeaponSocketFrame(seated.GetWorldMatrix(),pose);
+            bool occupied=valid && mvBulletChambers[chamber].mState!=eBulletChamberState_Empty;
+            bool updated=cLux_VR_UpdateRevolverChamberContact(epoch,gun,chamber,occupied,pose);
+            complete=valid && updated && complete;
+        }
+        return complete;
+    }
+    // R24 #17 (user on 1269): "with the revolver, it's just 'bring a bullet near
+    // the cylinder, and it'll teleport into the chamber,' but I'd like to have a
+    // similar loading system like the shotgun, where it'd align itself and I'd
+    // have to move my controller to insert the bullet". The captured round is
+    // shown on the chosen chamber's axis (graphics-only, as the shotgun shell)
+    // while the held round is hidden; the loading hand's motion along the axis
+    // pushes it in; two-thirds inside the native load commits. Pulled back out
+    // or 7 cm off the axis it returns to the hand.
+    [nosave] bool mbBunkerVRRoundAligned=false;
+    [nosave] uint64 mlBunkerVRRoundTicket=0,mlBunkerVRRoundEpoch=0;
+    [nosave] int mlBunkerVRRoundChamber=-1;
+    [nosave] tID mBunkerVRRoundActor=tID_Invalid,mBunkerVRRoundMeshID=tID_Invalid;
+    [nosave] cMeshEntity@ mBunkerVRRoundMesh=null;
+    [nosave] float mfBunkerVRRoundTick=1.f;
+    void BunkerVRRoundAlignShow(const cMatrixf &in target,float depth)
+    {
+        if(mBunkerVRRoundMesh is null || cLux_ID_MeshEntity(mBunkerVRRoundMeshID) !is mBunkerVRRoundMesh)return;
+        cMatrixf pose=target;pose.SetTranslation(cMath_MatrixMul(target,cVector3f(depth,0,0)));
+        mBunkerVRRoundMesh.SetWorldMatrix(pose);
+        // R37 U1 row 17 (user on 1421: the round "almost penetrates the cylinder"): placed from the
+        // gun's unshifted bones; drawn on the gun as drawn (held render shift) on every render.
+        cLux_VR_LatchHeldDisplay(cLux_VR_GetEpoch(),0,mBunkerVRRoundMeshID);
+    }
+    void BunkerVRRoundAlignBegin(iScrItemHandler_Interface@ handler,uint64 ticket,int chamber,const cMatrixf &in target)
+    {
+        mbBunkerVRRoundAligned=true;mlBunkerVRRoundTicket=ticket;mlBunkerVRRoundEpoch=cLux_VR_GetEpoch();
+        mlBunkerVRRoundChamber=chamber;mfBunkerVRRoundTick=1.f;
+        mBunkerVRRoundActor=handler.BunkerVRHeldRoundActorID();
+        cLuxProp@ actor=cLux_ID_Prop(mBunkerVRRoundActor);
+        if(actor !is null && actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(false);
+        cLuxMap@ map=cLux_GetCurrentMap();
+        cMesh@ round=map is null?null:cResources_CreateMesh("entities/bunker_vr/ammunition/revolver_live.msh");
+        cMeshEntity@ entity=round is null?null:map.GetWorld().CreateMeshEntity("BunkerVR_RoundAlign_"+mlBunkerVRRoundEpoch+"_"+mBaseObj.GetName(),round,false);
+        if(round !is null && entity is null)cResources_DestroyMesh(round);
+        if(entity !is null)
+        {
+            entity.SetIsOccluder(false);
+            entity.SetRenderFlagBit(eRenderableFlag_VisibleInReflection,false);
+            @mBunkerVRRoundMesh=entity;mBunkerVRRoundMeshID=entity.GetID();
+        }
+        handler.BunkerVRRegisterShellAlign(mBunkerVRRoundMeshID,mBunkerVRRoundActor);
+        BunkerVRRoundAlignShow(target,cLux_VR_RoundInsertionTravelDepth());
+    }
+    void BunkerVRRoundAlignEnd(bool committed)
+    {
+        bool live=mlBunkerVRRoundEpoch==cLux_VR_GetEpoch();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        if(live && map !is null && mBunkerVRRoundMesh !is null && cLux_ID_MeshEntity(mBunkerVRRoundMeshID) is mBunkerVRRoundMesh)
+            map.GetWorld().DestroyMeshEntity(mBunkerVRRoundMesh);
+        if(live && !committed)
+        {
+            cLuxProp@ actor=cLux_ID_Prop(mBunkerVRRoundActor);
+            if(actor !is null && actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(true);
+        }
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler !is null)handler.BunkerVRClearShellAlign();
+        if(live)cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(),committed);
+        @mBunkerVRRoundMesh=null;mBunkerVRRoundMeshID=tID_Invalid;mBunkerVRRoundActor=tID_Invalid;
+        mbBunkerVRRoundAligned=false;mlBunkerVRRoundTicket=0;mlBunkerVRRoundEpoch=0;mlBunkerVRRoundChamber=-1;
+    }
+    void BunkerVRRoundAlignGuard(cMeshEntity@ mesh)
+    {
+        // R88l (audit finding 2): a deferred alignment is stepped only by an allowed insertion update; once the
+        // weapon is no longer allowed (put-away, holster clip, use state) cancel it and its native capture, so the
+        // same round can be captured again later.
+        if(mbBVRCapturePending && !BunkerVRManualWeaponAllowed())BunkerVRCapturePendingClear(true);
+        if(!mbBunkerVRRoundAligned)return;
+        if(mlBunkerVRRoundEpoch!=cLux_VR_GetEpoch())
+        {
+            // Old-world references are dropped, never queried or destroyed.
+            @mBunkerVRRoundMesh=null;mBunkerVRRoundMeshID=tID_Invalid;mBunkerVRRoundActor=tID_Invalid;
+            mbBunkerVRRoundAligned=false;mlBunkerVRRoundTicket=0;mlBunkerVRRoundEpoch=0;mlBunkerVRRoundChamber=-1;BunkerVRCapturePendingClear(false);return;
+        }
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null || mesh is null || !BunkerVRManualWeaponAllowed() ||
+           handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"Ammunition")!=mlBunkerVRRoundTicket)
+            BunkerVRRoundAlignEnd(false);
+    }
+    [nosave] uint64 mlBVRGuideEpoch=0;
+    [nosave] array<uint64> mvBVRGuideStep;
+    [nosave] array<tID> mvBVRGuideActor;
+    void BunkerVRGuideLooseRound(cLuxMap@ map,iPhysicsBody@ body,const tID &in actor,
+                                 const cMatrixf &in round,const cMatrixf &in socket,uint chamber)
+    {
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(mlBVRGuideEpoch!=epoch){
+            mvBVRGuideStep.resize(0);mvBVRGuideActor.resize(0);
+            mvBVRGuideStep.resize(6);mvBVRGuideActor.resize(6);mlBVRGuideEpoch=epoch;
+        }
+        if(chamber>=mvBVRGuideStep.length() || !body.GetCollide() || !body.GetGravity())return;
+        iPhysicsBody@ cylinder=mBaseObj.GetBodyFromName("VR_Cylinder");
+        if(cylinder is null)return;
+        float dt=0.f;
+        uint64 step=cLux_VR_LooseBoreGuideStep(epoch,map.GetPhysicsWorld(),mBaseObj.GetID(),actor,
+            round,socket,chamber,mvBVRGuideStep[chamber],mvBVRGuideActor[chamber]==actor,dt);
+        if(step==0)return;
+        uint64 prior=mvBVRGuideStep[chamber];
+        mvBVRGuideStep[chamber]=step;mvBVRGuideActor[chamber]=actor;
+        if(cLux_VR_PhysicalRoundSourceProbe() && (step%30==0 || step!=prior+1))
+            LogNewLine("BVR_LOOSE_BORE_GUIDE chamber="+chamber+" step="+step);
+    }
+    bool BunkerVRTryWorldRoundSeating397(cMeshEntity@ mesh)
+    {
+        if(!BunkerVRManualWeaponAllowed() || mesh is null || mlBunkerVRCylinderPhase!=2)return false;
+        cLuxMap@ map=mBaseObj.GetMap();
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(map is null || handler is null || !handler.BunkerVRWorldRoundRetirementAvailable())return false;
+        uint64 epoch=cLux_VR_GetEpoch();
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cBoneState@ cylinder=mesh.GetBoneStateFromName("j_cylinder");
+        if(cylinder is null || !cLux_VR_CylinderOpen(cylinder.GetLocalMatrix()))return false;
+        bool physical=mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent";
+        for(uint candidate=0;candidate<128;++candidate)
+        {
+            tID actorID=tID_Invalid,bodyID=tID_Invalid;cMatrixf round=cMatrixf_Identity;
+            if(!cLux_VR_WorldRoundCandidate397(epoch,map.GetPhysicsWorld(),candidate,actorID,bodyID,round))continue;
+            int nearest=-1;float distance=1000000.f;cMatrixf selected=cMatrixf_Identity;
+            for(uint chamber=0;chamber<mvBulletChambers.length();++chamber)
+            {
+                cMatrixf target=cMatrixf_Identity;
+                if(physical){
+                    if(!cLux_VR_ReadRevolverChamber(epoch,mBaseObj.GetID(),chamber,target))return false;
+                }else{
+                    cBoneState@ bone=mesh.GetBoneStateFromName(mvBulletChambers[chamber].msBoneName);
+                    if(bone is null || !cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(),target))continue;
+                }
+                // The entering nose selects the hole. A tilted cartridge's
+                // rear can be nearer a neighbouring chamber while its nose
+                // is already inside this one. Native geometry still gates use.
+                cVector3f nose=cMath_MatrixMul(round,cVector3f(-.0493561514f,0.f,0.f));
+                cVector3f local=cMath_MatrixMul(cMath_MatrixInverse(target),nose);
+                float radial=local.y*local.y+local.z*local.z;
+                if(radial<distance){distance=radial;nearest=int(chamber);selected=target;}
+            }
+            if(nearest<0)continue;
+            // Occupied holes must reject rather than load a neighbouring hole.
+            if(mvBulletChambers[nearest].mState!=eBulletChamberState_Empty)continue;
+            bool seated=cLux_VR_WorldRoundSeated397(round,selected,uint(nearest));
+            if(!seated && (!physical || distance>=.004f*.004f))continue;
+            cLuxProp@ actor=cLux_ID_Prop(actorID);
+            if(actor is null || actor.GetMap() !is map || !actor.IsActive() || actor.GetInteractionDisabled() ||
+               !actor.GetVarBool("BunkerVR_AmmoCommitted"))continue;
+            iPhysicsBody@ body=actor.GetMainBody();
+            if(body is null || body.GetID()!=bodyID ||
+               !cLux_VR_ConsumeWorldRound397(epoch,map.GetPhysicsWorld(),body,actor,actorID,bodyID,false))continue;
+            if(!seated){
+                BunkerVRGuideLooseRound(map,body,actorID,round,selected,uint(nearest));
+                continue;
+            }
+            bool collide=body.GetCollide(),gravity=body.GetGravity();
+            body.SetCollide(false);body.SetCollideCharacter(false);body.SetGravity(false);
+            if(!cLux_VR_ConsumeWorldRound397(epoch,map.GetPhysicsWorld(),body,actor,actorID,bodyID,true))
+            {body.SetCollide(collide);body.SetGravity(gravity);continue;}
+            // No callback between resource retirement and the native chamber write.
+            actor.SetVarBool("BunkerVR_AmmoCommitted",false);
+            actor.SetScriptableIsSaved(false);body.SetScriptableIsSaved(false);
+            mvBulletChambers[nearest].mState=eBulletChamberState_Unspent;
+            actor.SetInteractionDisabled(true);
+            if(actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(false);
+            bool queued=handler.BunkerVRQueueWorldRoundRetirement(epoch,actorID,bodyID);
+            if(cLux_VR_PhysicalRoundSourceProbe())LogNewLine("BUNKER_VR_WORLD_ROUND_SEATED397 CHAMBER "+nearest+" RETIRE_QUEUED "+queued);
+            BunkerVRMechanicalSound("weapons/revolver/load_bullet");
+            BunkerVRBodyFoley("load_bullet","add");
+            BunkerVRSeriesLoaded();   // R88k: the close then plays native EndReload
+            uint gunHand=cLux_VR_GunPhysicalHand(epoch,0);
+            if(gunHand<2)cLux_VR_WeaponFeedback(epoch,gunHand,2);
+            UpdateBulletVisibility();Save();return true;
+        }
+        return false;
+    }
+    void BunkerVRTryInsertRound(cMeshEntity@ mesh)
+    {
+        BunkerVRSeatVisualStep(mesh);
+        BunkerVRRoundAlignGuard(mesh);
+        if(!BunkerVRUpdateRoundContact(mesh))return;
+        if(BunkerVRTryWorldRoundSeating397(mesh))return;
+        if (!BunkerVRManualWeaponAllowed() || mesh is null) return;
+        iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if (handler is null) return;
+        uint gunHand=cLux_VR_GunPhysicalHand(cLux_VR_GetEpoch(),0);
+        if(gunHand>1)return;
+        uint64 ticket = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "Ammunition");
+        if (ticket == 0) return;
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cBoneState@ cylinder = mesh.GetBoneStateFromName("j_cylinder");
+        // R88i audit: never while closing (phase 3). The close indexing already ran at the close's
+        // start (BunkerVRCylinderAction); a capture rotation or commit then would follow it.
+        bool open = mlBunkerVRCylinderPhase != 3 && cylinder !is null && cLux_VR_CylinderOpen(cylinder.GetLocalMatrix());
+        // R24 #17: an aligned round rides the chamber axis with the loading
+        // hand's push; two-thirds inside, the native load commits.
+        if (mbBunkerVRRoundAligned)
+        {
+            int aligned = mlBunkerVRRoundChamber;
+            cMatrixf socket = cMatrixf_Identity;
+            cBoneState@ seat = aligned >= 0 && aligned < int(mvBulletChambers.length()) ? mesh.GetBoneStateFromName(mvBulletChambers[aligned].msBoneName) : null;
+            bool valid = open && seat !is null && cLux_VR_WeaponSocketFrame(seat.GetWorldMatrix(), socket) &&
+                mvBulletChambers[aligned].mState == eBulletChamberState_Empty && ticket == mlBunkerVRRoundTicket;
+            float depth = 0.f;
+            uint travel = valid ? cLux_VR_RoundInsertionTravel(cLux_VR_GetEpoch(), ticket, socket, depth) : 0;
+            if (travel == 0) { BunkerVRRoundAlignEnd(false); return; }
+            BunkerVRRoundAlignShow(socket, depth);
+            if (depth < mfBunkerVRRoundTick - .008f) { mfBunkerVRRoundTick = depth; cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 1); }
+            if (travel == 1) return;
+            if (!handler.BunkerVRCommitHeldRound(ticket, mBaseObj.GetID(), "Ammunition")) { BunkerVRRoundAlignEnd(false); return; }
+            // The exact-stack debit and chamber write have no callback between them.
+            mvBulletChambers[aligned].mState = eBulletChamberState_Unspent;
+            handler.BunkerVRFinishRoundInsertion(ticket,mBaseObj.GetID(),"Ammunition");
+            BunkerVRRoundAlignEnd(true);
+            BunkerVRMechanicalSound("weapons/revolver/load_bullet");
+            BunkerVRBodyFoley("load_bullet","add");
+            BunkerVRSeriesLoaded();   // R88k: the close then plays native EndReload
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 2);
+            UpdateBulletVisibility();
+            // The rest of the way to the seat.
+            BunkerVRSeatVisualBegin(aligned, depth, 0.f);
+            Save();
+            return;
+        }
+        // 1134 user design (reload redesign): a round brought near the open
+        // cylinder goes into the TOP (firing-position) chamber, as the native
+        // reload does (eGunEvent_HideReloadBullet loads GetCurrentChamberId()).
+        // While a seating travel plays, no other round is taken.
+        // R88k (1856a): a capture at an occupied top chamber waits, the round held in the hand, until the indexed
+        // chamber has arrived at the top; its alignment then begins from that same capture (revolver_mechanism.hps).
+        cMatrixf arrived = cMatrixf_Identity;
+        uint pending = BunkerVRCapturePendingStep(mesh, open, ticket, arrived);
+        if (pending == 1) return;
+        if (pending == 2)
+        {
+            int c = mlBVRCapturePendingChamber;
+            BunkerVRCapturePendingClear(false);
+            if (!cLux_VR_RoundInsertionBeginTravel(cLux_VR_GetEpoch(), arrived))
+            { cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(), false); return; }
+            BunkerVRRoundAlignBegin(handler, ticket, c, arrived);
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 1);
+            return;
+        }
+        if (!open) return;
+        int top = BunkerVRRoundCaptureChamber();
+        if (top < 0) return;
+        cBoneState@ bone = mesh.GetBoneStateFromName(mvBulletChambers[top].msBoneName);
+        cMatrixf target = cMatrixf_Identity;
+        if (bone is null || !cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(), target)) return;
+        // Capture is tested at the top position whatever chamber is there.
+        if (!cLux_VR_RoundInsertion(cLux_VR_GetEpoch(), ticket, 0, 0, true, target)) return;
+        // An occupied top chamber steps the cylinder to the next empty one,
+        // in the native ReloadEnd rotation direction.
+        int captureSteps = 0;
+        for (uint i=0; i<mvBulletChambers.length() && mvBulletChambers[GetCurrentChamberId()].mState != eBulletChamberState_Empty; ++i)
+        { RotateCylinder(true, true); ++captureSteps; }
+        // R88k: native StartReload (first load of the series) or Spin (a later one) when the top chamber was
+        // occupied; nothing when it was empty (native InsertBullet directly). Once per capture.
+        BunkerVRSeriesCapture(captureSteps);
+        uint chamber = uint(GetCurrentChamberId());
+        if (mvBulletChambers[chamber].mState != eBulletChamberState_Empty)
+        { cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(), false); return; }
+        // R88k (1856a): the cylinder turned; align only once that chamber has arrived at the top.
+        // R88l (audit finding 3): also when it did not turn for this capture but is still turning from an earlier
+        // commit (SEAT_END RotateCylinder(true,true) commits the angle at once; the physical carrier's cylinder
+        // motor reaches it later): never align on a chamber that is still moving.
+        if (captureSteps > 0 || !BunkerVRCylinderReachedEndpoint(false)) { BunkerVRCapturePendingBegin(int(chamber), ticket); return; }
+        // R24 #17: align on that chamber's axis; the hand's push does the rest.
+        if (!cLux_VR_RoundInsertionBeginTravel(cLux_VR_GetEpoch(), target))
+        { cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(), false); return; }
+        BunkerVRRoundAlignBegin(handler, ticket, int(chamber), target);
+        cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 1);
+    }
+
+    void _Global_BunkerVRAmmoDrawProbeSetup()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || mBaseObj.GetName()!=
+            "BunkerVR_HipFixture_"+cLux_VR_GetEpoch()+"_0")return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null)return;
+        bool enabled=cScript_GetGlobalArgBool(0);
+        BunkerVRUpdateCylinder(mesh,0.f);
+        mlBunkerVRCylinderPhase=enabled?2:0;BunkerVRApplyCylinder(mesh);
+        cScript_SetGlobalReturnBool(true);
+    }
+
+    void _Global_BunkerVRInsertionProbe()
+    {
+        if (!cLux_VR_RoundSaveProbe() || mBaseObj.GetName() != "BunkerVR_HipFixture_" + cLux_VR_GetEpoch() + "_0") return;
+        iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if (handler is null) return;
+        cMeshEntity@ mesh = mBaseObj.GetMeshEntity();
+        if (mesh is null) return;
+        cMatrixf target = cMatrixf_Identity;
+        bool ok = true;
+        uint soundCount = mlBunkerVRMechanicalSoundProbeCount;
+        int savedChamber = 0; float savedAngle = 0.f; array<int> savedStates;
+        MapTransfer_LoadState_Gun(savedChamber, savedAngle, savedStates);
+        uint savedPhase=0;float savedTime=0.f;
+        MapTransfer_LoadState_GunMechanism(savedPhase,savedTime);
+        mlCylinderRotationsQueued = 0; mlCylinderStepsToWantedChamber = 0; mfCylinderAngle = 0.f;
+        mlCurrentChamberId = 0; // the top chamber the redesigned loading targets
+        for (uint i=0;i<mvBulletChambers.length();++i)
+        {
+            mvBulletChambers[i].mState = eBulletChamberState_Empty;
+            mesh.GetBoneStateFromName(mvBulletChambers[i].msBoneName).SetMatrix(mvBulletChambers[i].mtxDefaultLocalTransform);
+        }
+        cMatrixf cylinderPose = cMatrixf_Identity, leverPose = cMatrixf_Identity;
+        ok = cLux_VR_RevolverPose(false, 1.f, 0.f, cylinderPose, leverPose);
+        cBoneState@ cylinder = mesh.GetBoneStateFromName("j_cylinder");
+        cylinder.SetUsePreTransform(false); cylinder.SetMatrix(cylinderPose);
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        ok = cLux_VR_WeaponSocketFrame(mesh.GetBoneStateFromName(mvBulletChambers[0].msBoneName).GetWorldMatrix(), target) && ok;
+        float length=0==0?.0493561514f:.0454105921f;
+        // 1134 reload redesign: outside the capture zone, then two in-zone
+        // samples of one continuous approach load (src/round_insertion.h).
+        array<float> depths = {length+.08f,length+.04f,length+.02f};
+        for (uint i=0;i<depths.length();++i)
+        {
+            ok = cLux_VR_RoundInputPlace(0, target, depths[i]) && ok;
+            BunkerVRTryInsertRound(mesh);
+            if (i+1 < depths.length()) ok = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "Ammunition") != 0 &&
+                ItemType_GetCountInInventory("Ammunition") == 3 && ok;
+        }
+        ok = mfBunkerVRSeatTime >= 0.f && ok;   // the seating travel started
+        BunkerVRSeatVisualEnd();
+        ok = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "Ammunition") == 0 &&
+            ItemType_GetCountInInventory("Ammunition") == 2 && ok;
+        ok = mvBulletChambers[0].mState == eBulletChamberState_Unspent && ok;
+        uint64 blocked = handler.BunkerVRBeginHeldRound();
+        ok = blocked != 0 && ok;
+        int blockedTop=GetCurrentChamberId();
+        for (uint i=0;i<mvBulletChambers.length();++i) mvBulletChambers[i].mState = eBulletChamberState_Unspent;
+        for (uint i=0;i<depths.length();++i)
+        {
+            ok = cLux_VR_RoundInputPlace(0, target, depths[i]) && ok;
+            BunkerVRTryInsertRound(mesh);
+        }
+        ok = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "Ammunition") == blocked &&
+            ItemType_GetCountInInventory("Ammunition") == 2 && ok;
+        ok = mlBunkerVRMechanicalSoundProbeCount == soundCount + 1 &&
+            mbBunkerVRMechanicalSoundProbeOK && ok;
+        handler.BunkerVRCancelHeldRound();
+        ok = GetCurrentChamberId() == blockedTop && ok;
+        for (uint i=1;i<mvBulletChambers.length();++i) mvBulletChambers[i].mState = eBulletChamberState_Empty;
+        mvBulletChambers[0].mState = eBulletChamberState_Unspent;
+        for (uint i=1;i<mvBulletChambers.length();++i) ok = mvBulletChambers[i].mState == eBulletChamberState_Empty && ok;
+        // Ammunition is fixture setup only. Actual chamber changes below
+        // must come through the production reservation/selector/debit path.
+        tString privateStack = ItemType_GetFirstInInventory("Ammunition");
+        bool allChambers = true;
+        for(uint selected=1;selected<mvBulletChambers.length();++selected)
+        {
+            // Item_SetAmount misleadingly matches TYPE, not item ID.
+            // Refill the exact private stack without exceeding its native cap.
+            iScrItem@ setupStack = handler.GetItemByID(privateStack);
+            if(setupStack is null) { allChambers=false; break; }
+            setupStack.SetAmount(2);
+            int before = ItemType_GetCountInInventory("Ammunition");
+            uint beforeSound = mlBunkerVRMechanicalSoundProbeCount;
+            uint64 held = handler.BunkerVRBeginHeldRound();
+            // Redesigned order: each round goes into the top chamber; after its
+            // travel the native ReloadEnd step brings the next empty one up.
+            int expected = GetCurrentChamberId();
+            bool selectedOK = before == 2 && setupStack.GetAmount() == 2 && held != 0 &&
+                mvBulletChambers[expected].mState == eBulletChamberState_Empty && cLux_VR_WeaponSocketFrame(
+                mesh.GetBoneStateFromName(mvBulletChambers[expected].msBoneName).GetWorldMatrix(), target);
+            for(uint step=0;step<depths.length();++step)
+            {
+                selectedOK = cLux_VR_RoundInputPlace(0,target,depths[step]) && selectedOK;
+                BunkerVRTryInsertRound(mesh);
+                if(step+1<depths.length()) selectedOK = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"Ammunition")==held &&
+                    ItemType_GetCountInInventory("Ammunition")==before && selectedOK;
+            }
+            BunkerVRSeatVisualEnd();
+            selectedOK = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"Ammunition")==0 &&
+                ItemType_GetCountInInventory("Ammunition")==before-1 &&
+                mlBunkerVRMechanicalSoundProbeCount==beforeSound+1 && mbBunkerVRMechanicalSoundProbeOK && selectedOK;
+            int loaded=0;
+            for(uint chamber=0;chamber<mvBulletChambers.length();++chamber)
+                if(mvBulletChambers[chamber].mState==eBulletChamberState_Unspent)++loaded;
+            selectedOK = loaded==int(selected)+1 && mvBulletChambers[expected].mState==eBulletChamberState_Unspent &&
+                (selected+1==mvBulletChambers.length() || GetCurrentChamberId()!=expected) && selectedOK;
+            LogNewLine("BUNKER_VR_REVOLVER_CHAMBER "+selected+" "+selectedOK);
+            allChambers = selectedOK && allChambers;
+            handler.BunkerVRCancelHeldRound();
+        }
+        iScrItem@ restoreStack = handler.GetItemByID(privateStack);
+        if(restoreStack !is null)restoreStack.SetAmount(2);
+        else allChambers=false;
+        ok = allChambers && ok;
+        MapTransfer_SaveState_Gun(savedChamber, savedAngle, savedStates);
+        MapTransfer_SaveState_GunMechanism(savedPhase,savedTime);
+        cScript_SetGlobalReturnBool(ok);
+    }
+    uint mlBunkerVRCylinderPhase = 0;
+    float mfBunkerVRCylinderTime = 0.f;
+    [nosave] uint64 mlBunkerVRCylinderEpoch = 0;
+    [nosave] float mfBVRMotionStart = -1.f;
+    [nosave] uint mlBVRSlowSwingReports = 0;
+    [nosave] bool mbBunkerVRCylinderOwned = false;
+    [nosave] uint64 mlBunkerVREjected = 0;
+    [nosave] uint mlBunkerVRCylinderHand = 2;
+    [nosave] float mfBunkerVRTurnTravel = 0.f;
+    [nosave] bool mbBunkerVRBalancing = false;
+    // R36: the visible part of the close's chamber indexing still to turn (radians,
+    // committed angle minus drawn angle at the start of the close; drawn x (1-progress)).
+    [nosave] float mfBunkerVRCloseIndexAngle = 0.f;
+    [nosave] uint mlBunkerVRBodyFoleyLogs = 0;
+
+    // R88i sound audit ("revolver cloth/rattle foley missing"): native reload/check clips on the player body
+    // (entities/character/player/player_bunker.ent) carry clothing + rattle foley that the VR cylinder and round
+    // handling never run: player_gun_bullet_check_open clothing/open + rattle/open, _close clothing/close +
+    // rattle/close, player_gun_reload_add_bullet_larm/_rarm clothing/load_bullet + rattle/add,
+    // player_gun_reload_remove_bullets clothing/empty + rattle/empty (all at clip time 0). Played on the gun in
+    // the hand (native R_Hand/L_Hand sockets). Kept out of BunkerVRMechanicalSound so its probe counts stay the
+    // gun-entity events only.
+    void BunkerVRBodyFoley(const tString &in clothing, const tString &in rattle)
+    {
+        bool played=mBaseObj.PlaySound("BunkerVR_Clothing","weapons/revolver/clothing/"+clothing,true,true) !is null;
+        played=mBaseObj.PlaySound("BunkerVR_Rattle","weapons/revolver/rattle/"+rattle,true,true) !is null && played;
+        if(mlBunkerVRBodyFoleyLogs<40)
+        {
+            ++mlBunkerVRBodyFoleyLogs;
+            LogNewLine("BunkerVR body foley: clothing/"+clothing+" rattle/"+rattle+" entity="+mBaseObj.GetName()+" played="+played);
+        }
+    }
+    // R88k native sound parity: one player-body foley event (weapons/revolver/<event>), played on the gun in the
+    // hand like BunkerVRBodyFoley and, like it, outside BunkerVRMechanicalSound and its probe counts. No AI rule:
+    // sounds/ai_reaction_sounds.dat reacts to "impact"/"scrape" only and the native reload/aim states broadcast nothing.
+    void BunkerVRWeaponFoley(const tString &in event)
+    {
+        bool played=mBaseObj.PlaySound("BunkerVR_Foley","weapons/revolver/"+event,true,true) !is null;
+        if(mlBunkerVRBodyFoleyLogs<40)
+        {
+            ++mlBunkerVRBodyFoleyLogs;
+            LogNewLine("BunkerVR weapon foley: weapons/revolver/"+event+" entity="+mBaseObj.GetName()+" played="+played);
+        }
+    }
+    // R88k native reload series (PlayerState_UsingGun_Reload / _Reload_Base). Natively a reload press from the
+    // bullet-check hold runs SetupReload: an EMPTY top chamber goes straight to InsertBullet (no cue); an occupied
+    // one plays StartReload first (player_gun_reload_start_larm/_rarm: clothing/load_start_left + _right); a later
+    // load of the same series whose top chamber is occupied plays Spin (gun_reload_cylinder_spin cylinder_spin +
+    // player_gun_reload_cylinder_spin_larm clothing/cylinder_turn); the series ends with EndReload
+    // (player_gun_reload_end_larm/_rarm: clothing/load_end_left, load_end_right, rattle/add_end) before the close.
+    // VR: one series per open cycle. The round capture indexes an occupied top chamber to the next empty one by the
+    // same rule (BunkerVRTryInsertRound), so its index steps choose the same cue; a round committed in this open
+    // cycle (hand insertion or world seating) makes the close (push/flick or holster) play EndReload first.
+    // Transient and world-scoped: a save/load or map change mid-cycle restarts the series (no EndReload for rounds
+    // loaded before it); letting go of the gun and taking it again within the world keeps it.
+    [nosave] bool mbBVRSeriesCaptured=false,mbBVRSeriesLoaded=false;
+    [nosave] uint64 mlBVRSeriesEpoch=0;
+    void BunkerVRSeriesReset(){mbBVRSeriesCaptured=false;mbBVRSeriesLoaded=false;mlBVRSeriesEpoch=0;}
+    void BunkerVRSeriesCapture(int steps)
+    {
+        if(mlBVRSeriesEpoch!=cLux_VR_GetEpoch()){BunkerVRSeriesReset();mlBVRSeriesEpoch=cLux_VR_GetEpoch();}
+        bool first=!mbBVRSeriesCaptured;
+        mbBVRSeriesCaptured=true;
+        if(steps<=0)return;
+        if(first){BunkerVRWeaponFoley("clothing/load_start_left");BunkerVRWeaponFoley("clothing/load_start_right");}
+        else{BunkerVRMechanicalSound("weapons/revolver/cylinder_spin");BunkerVRWeaponFoley("clothing/cylinder_turn");}
+    }
+    void BunkerVRSeriesLoaded()
+    {
+        if(mlBVRSeriesEpoch!=cLux_VR_GetEpoch()){BunkerVRSeriesReset();mlBVRSeriesEpoch=cLux_VR_GetEpoch();}
+        mbBVRSeriesCaptured=true;mbBVRSeriesLoaded=true;
+    }
+    void BunkerVRSeriesEnd()
+    {
+        bool loaded=mbBVRSeriesLoaded && mlBVRSeriesEpoch==cLux_VR_GetEpoch();
+        BunkerVRSeriesReset();
+        if(!loaded)return;
+        BunkerVRWeaponFoley("clothing/load_end_left");
+        BunkerVRWeaponFoley("clothing/load_end_right");
+        BunkerVRWeaponFoley("rattle/add_end");
+    }
+    // R88k native two-hand aim foley. Natively Henri's free left hand joins the revolver for a two-handed aim
+    // (PlayerState_UsingGun_Aim, eGunAimMode_TwoHands): tool_gun_dual_relaxed_tr_aim_larm plays
+    // clothing/load_start_left as it comes onto the gun, tool_gun_dual_aim_tr_relaxed_larm clothing/load_end_left as
+    // it leaves. In VR that hand is the support/second hand taking the revolver: both hands then hold the same
+    // native body ticket. The VR aim state runs those two left-arm clips as event-free _bvr aliases
+    // (weapon_trigger_patches.py, prepare_install_payload.py) so the cue is not doubled at the trigger. One cue per
+    // change of the two-hand state; none while the primary hand is between grips (hand-over, support promoted) or
+    // when the primary side or the world changes (adopted silently).
+    [nosave] bool mbBVRSupportHeld=false;
+    [nosave] uint mlBVRSupportSide=2;
+    [nosave] uint64 mlBVRSupportEpoch=0;
+    void BunkerVRSupportFoley(uint64 epoch,uint holdingSide)
+    {
+        if(holdingSide>1){mlBVRSupportEpoch=0;return;}
+        uint64 grip=cLux_VR_HeldGripTicket(epoch,holdingSide);
+        if(grip==0)return;
+        bool held=cLux_VR_HeldGripTicket(epoch,1-holdingSide)==grip;
+        if(mlBVRSupportEpoch!=epoch || mlBVRSupportSide!=1-holdingSide)
+        {mlBVRSupportEpoch=epoch;mlBVRSupportSide=1-holdingSide;mbBVRSupportHeld=held;return;}
+        if(held==mbBVRSupportHeld)return;
+        mbBVRSupportHeld=held;
+        BunkerVRWeaponFoley(held?"clothing/load_start_left":"clothing/load_end_left");
+    }
+
+    // R36 (user on 1404: "when I reload the revolver, and close the cylinder, the live bullet
+    // [is] never the one at the hammer, so I have to dry fire ... multiple times"). Native
+    // eGunEvent_CloseCylinder (Prop_Gun.hps) turns the cylinder left to the first live chamber
+    // that starts the run of live rounds ("So all unspent chambers line up"); VR suppressed every
+    // native cylinder event and never replaced that search. The same search, unchanged: the
+    // number of left steps, or the chamber count when no round is live (no turn).
+    int BunkerVRNativeCloseSteps()
+    {
+        int lSteps = 0;
+        int lUnspentCount = GetUnspentBulletCount();
+        int lMaxId = mvBulletChambers.size() - 1;
+        int lCurrentId = GetCurrentChamberId();
+        int lPrevId = (lCurrentId + 1) % mvBulletChambers.size();
+        while (lSteps < int(mvBulletChambers.size()))
+        {
+            if (lCurrentId < 0) lCurrentId = lMaxId;
+            if (lPrevId < 0) lPrevId = lMaxId;
+            cBulletChamber@ pCurrent = mvBulletChambers[lCurrentId];
+            cBulletChamber@ pPrev = mvBulletChambers[lPrevId];
+            if (lUnspentCount >= 2)
+            {
+                if (pCurrent.mState == eBulletChamberState_Unspent &&
+                    (pPrev.mState == eBulletChamberState_Spent || pPrev.mState == eBulletChamberState_Empty)) break;
+            }
+            else if (pCurrent.mState == eBulletChamberState_Unspent) break;
+            --lCurrentId; --lPrevId; ++lSteps;
+        }
+        return lSteps;
+    }
+    // Commits the native close indexing at the start of the VR close (index and angle saved at
+    // once, as native RotateCylinder commits); the drawn cylinder turns there during the swing.
+    void BunkerVRIndexOnClose()
+    {
+        mfBunkerVRCloseIndexAngle = 0.f;
+        int steps = BunkerVRNativeCloseSteps();
+        if (steps <= 0 || steps >= int(mvBulletChambers.size())) return;
+        float before = mfCylinderAngle;
+        RotateCylinder(true, false);
+        float step = mfCylinderAngle - before;
+        while (step > 3.14159f) step -= 6.28318f;
+        while (step < -3.14159f) step += 6.28318f;
+        for (int i=1; i<steps; ++i) RotateCylinder(true, false);
+        mfBunkerVRCloseIndexAngle = step * float(steps);
+        if (mlBunkerVRCloseIndexReports < 12)
+        {
+            ++mlBunkerVRCloseIndexReports;
+            LogNewLine("BunkerVR revolver close index: steps="+steps+" chamber="+GetCurrentChamberId()+" unspent="+GetUnspentBulletCount()+
+                " live="+(mvBulletChambers[GetCurrentChamberId()].mState == eBulletChamberState_Unspent));
+        }
+    }
+    [nosave] int mlBunkerVRCloseIndexReports = 0;
+    float BunkerVRCloseIndexRemaining(float progress)
+    {
+        return mlBunkerVRCylinderPhase == 3 ? mfBunkerVRCloseIndexAngle * (1.f - cMath_Clamp(progress, 0.f, 1.f)) : 0.f;
+    }
+
+    void _Global_BunkerVRReserveCylinder()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(mlBunkerVRCylinderPhase!=2 || !BunkerVRManualWeaponAllowed() ||
+           Item_GetHeldType(eItemHandlerHand_Left)!="")return;
+        cScript_SetGlobalReturnBool(cLux_VR_CylinderTurnReady(cLux_VR_GetEpoch(),mBaseObj.GetID()));
+    }
+
+    void BunkerVRRestoreCylinder(uint phase,float time)
+    {
+        mfBunkerVRTurnTravel=0.f;
+        mfBunkerVRCloseIndexAngle=0.f;   // R36: the index itself is committed and saved
+        // Restore values only: no native callback, rotation, sound or input
+        // lease. Old saves default closed. Reject invalid travel as a tuple.
+        bool moving=phase==1 || phase==3;
+        float duration=moving?cLux_VR_RevolverDuration(phase==3):0.f;
+        bool valid=phase<=3 && time>=0.f && time<=duration;
+        mlBunkerVRCylinderPhase=valid?phase:0;
+        mfBunkerVRCylinderTime=valid?time:0.f;
+    }
+
+    void BunkerVRCommitPendingCylinderRotation()
+    {
+        // GetCurrentChamberId already includes this queued post-shot step.
+        // Materialize that same index before copying to a new prop, whose
+        // native Init has no queued animation. AnimationOver then sees zero.
+        if(!cLux_VR_MotionControlsActive())return;
+        if(mlCylinderRotationsQueued>0)RotateCylinder(true,false);
+        mlCylinderRotationsQueued=0;
+    }
+
+    void _Global_BunkerVRCanDrawAmmo()
+    {
+        // R88i (audit; brief: "Ammo and lighter retrieval only work if the item is in the inventory", otherwise the
+        // shoulder pulls out the bag): with no round in the inventory, or no chamber a round could go into (all
+        // live), the shoulder is not an ammo source and gives the bag.
+        // R88l (audit finding 5): only an EMPTY chamber is room. Capture and world seating need one
+        // (BunkerVRRoundCaptureChamber); a spent case must be tipped out first, so spent+live chambers give the bag.
+        bool room=false;
+        for(uint i=0;i<mvBulletChambers.length() && !room;++i)room=mvBulletChambers[i].mState==eBulletChamberState_Empty;
+        cScript_SetGlobalReturnBool(BunkerVRManualWeaponAllowed() && mbBunkerVRCylinderOwned &&
+            mlBunkerVRCylinderEpoch==cLux_VR_GetEpoch() && mlBunkerVRCylinderPhase==2 &&
+            room && ItemType_GetCountInInventory("Ammunition")>0);
+    }
+    // Read-only fixture probe: the cylinder is open (finished opening swing) on this weapon's own
+    // mechanism. The fixtures used _Global_BunkerVRCanDrawAmmo for this until R88i added its
+    // inventory/room terms (an open cylinder with no ammo in the inventory then read "closed").
+    void _Global_BunkerVRCylinderOpenProbe()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRManualWeaponAllowed() && mbBunkerVRCylinderOwned &&
+            mlBunkerVRCylinderEpoch==cLux_VR_GetEpoch() && mlBunkerVRCylinderPhase==2);
+    }
+
+    // R88k read-only fixture probe: the top (firing-position) chamber is empty. The native reload rule that decides
+    // whether a load starts with StartReload (occupied) or goes straight to InsertBullet (empty).
+    void _Global_BunkerVRTopChamberEmptyProbe()
+    {
+        int c=GetCurrentChamberId();
+        cScript_SetGlobalReturnBool(c>=0 && uint(c)<mvBulletChambers.length() &&
+            mvBulletChambers[c].mState==eBulletChamberState_Empty);
+    }
+
+    void BunkerVREmptyCases(cMeshEntity@ mesh)
+    {
+        if (mlBunkerVRCylinderPhase != 2 || !BunkerVRManualWeaponAllowed()) return;
+        bool changed = false;
+        for (uint i=0;i<mvBulletChambers.length();++i)
+        {
+            if (mvBulletChambers[i].mState != eBulletChamberState_Spent) continue;
+            cBoneState@ bone = mesh.GetBoneStateFromName(mvBulletChambers[i].msBoneName);
+            cMatrixf socket = cMatrixf_Identity;
+            if (bone is null || !cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(), socket)) continue;
+            cVector3f outAxis = socket.GetTranspose().GetRight();
+            if (outAxis.y > -.6f) continue;
+            tString name = "BunkerVR_Eject_" + mBaseObj.GetName() + "_" + cLux_VR_GetEpoch() + "_" + (++mlBunkerVREjected);
+            uint64 epoch=cLux_VR_GetEpoch(),token=0,permit=0;tID actorID=tID_Invalid,bodyID=tID_Invalid;
+            if (!BunkerVR_PrepareEjectRound(name,0,true,mBaseObj.GetID(),mBaseObj.GetMatrix(),socket,
+                cVector3f(.08f,0.f,0.f),token,permit,actorID,bodyID))
+            {BunkerVR_CancelEjectRound(epoch,token,actorID);continue;}
+            if(!BunkerVRManualWeaponAllowed())
+            {BunkerVR_CancelEjectRound(epoch,token,actorID);continue;}
+            mvBulletChambers[i].mState = eBulletChamberState_Empty;
+            if(!BunkerVR_FinishEjectRound(epoch,token,permit,mBaseObj.GetID(),actorID,bodyID,true))
+            {
+                mvBulletChambers[i].mState=eBulletChamberState_Spent;
+                BunkerVR_CancelEjectRound(epoch,token,actorID);continue;
+            }
+            changed = true;
+        }
+        // Tilting the cases out replaces player_gun_reload_remove_bullets: its foley once per tip-out
+        // (all chambers share the barrel axis, so one tilt drops them in the same update).
+        if (changed) { BunkerVRBodyFoley("empty","empty"); UpdateBulletVisibility(); Save(); }
+    }
+
+    void _Global_BunkerVRCylinderProbe()
+    {
+        if (!cLux_VR_RoundSaveProbe() || mBaseObj.GetName() != "BunkerVR_HipFixture_" + cLux_VR_GetEpoch() + "_0") return;
+        int savedChamber = 0; float savedAngle = 0.f; array<int> savedStates;
+        MapTransfer_LoadState_Gun(savedChamber, savedAngle, savedStates);
+        uint savedPhase=0;float savedTime=0.f;
+        MapTransfer_LoadState_GunMechanism(savedPhase,savedTime);
+        cMeshEntity@ mesh = mBaseObj.GetMeshEntity();
+        bool ok = mesh !is null;
+        int ammo = ItemType_GetCountInInventory("Ammunition");
+        array<int> states;
+        for (uint i=0;i<mvBulletChambers.length();++i) states.push_back(int(mvBulletChambers[i].mState));
+        BunkerVRUpdateCylinder(mesh, 0.f);
+        // The revised preceding draw/insertion fixture leaves the cylinder
+        // open. Close through the real mechanism before this closed-start
+        // history; do not seed a desired closed state or count setup audio as
+        // one of this history's six expected mechanical sounds.
+        if(mlBunkerVRCylinderPhase==2)
+        {
+            BunkerVRCylinderAction(2);
+            for(uint i=0;i<40;++i)BunkerVRUpdateCylinder(mesh,.05f);
+        }
+        uint soundCount = mlBunkerVRMechanicalSoundProbeCount;
+        _Global_BunkerVRMechanicalReady(); ok = cScript_GetGlobalReturnBool() && ok;
+        BunkerVRCylinderAction(1);
+        _Global_BunkerVRMechanicalReady(); ok = !cScript_GetGlobalReturnBool() && ok;
+        _Global_BunkerVRCanHolster(); ok = !cScript_GetGlobalReturnBool() && ok;
+        for (uint i=0;i<40;++i) BunkerVRUpdateCylinder(mesh, .05f);
+        ok = mlBunkerVRCylinderPhase == 2 && cLux_VR_CylinderOpen(mesh.GetBoneStateFromName("j_cylinder").GetLocalMatrix()) && ok;
+        _Global_BunkerVRCanHolster(); ok = !cScript_GetGlobalReturnBool() && ok;
+        int chamber = mlCurrentChamberId; float angle = mfCylinderAngle;
+        array<eGunEvent> events = {eGunEvent_ShowReloadBullet, eGunEvent_HideReloadBullet,
+            eGunEvent_EmptyBullets, eGunEvent_ReloadEnd, eGunEvent_Spin,
+            eGunEvent_OpenCylinder, eGunEvent_CloseCylinder, eGunEvent_AlignCylinderForReload};
+        for (uint i=0;i<events.length();++i) HandleEvent(events[i]);
+        ok = chamber == mlCurrentChamberId && angle == mfCylinderAngle &&
+            ammo == ItemType_GetCountInInventory("Ammunition") && ok;
+        for (uint i=0;i<states.length();++i) ok = states[i] == int(mvBulletChambers[i].mState) && ok;
+        // Invalid time steps cannot advance a mechanism across an input gap.
+        BunkerVRCylinderAction(2); BunkerVRUpdateCylinder(mesh, 1.f);
+        ok = mlBunkerVRCylinderPhase == 3 && mfBunkerVRCylinderTime == 0.f && ok;
+        for (uint i=0;i<40;++i) BunkerVRUpdateCylinder(mesh, .05f);
+        _Global_BunkerVRMechanicalReady(); ok = cScript_GetGlobalReturnBool() && ok;
+        BunkerVRCylinderAction(1);
+        for (uint i=0;i<40;++i) BunkerVRUpdateCylinder(mesh, .05f);
+        BunkerVRCylinderAction(3);
+        for (uint i=0;i<40;++i) BunkerVRUpdateCylinder(mesh, .05f);
+        _Global_BunkerVRMechanicalReady(); ok = cScript_GetGlobalReturnBool() && ok;
+        ok = !cLux_VR_CylinderOpen(mesh.GetBoneStateFromName("j_cylinder").GetLocalMatrix()) && ok;
+        _Global_BunkerVRCanHolster(); ok = cScript_GetGlobalReturnBool() && ok;
+        ok = mlBunkerVRMechanicalSoundProbeCount == soundCount + 6 &&
+            mbBunkerVRMechanicalSoundProbeOK && ok;
+        cMatrixf original = mBaseObj.GetMatrix();
+        mlBunkerVRCylinderPhase = 2;
+        mvBulletChambers[0].mState = eBulletChamberState_Spent;
+        mvBulletChambers[1].mState = eBulletChamberState_Unspent;
+        for (uint i=2;i<mvBulletChambers.length();++i) mvBulletChambers[i].mState = eBulletChamberState_Empty;
+        BunkerVRApplyCylinder(mesh); BunkerVREmptyCases(mesh);
+        ok = mvBulletChambers[0].mState == eBulletChamberState_Spent && ok;
+        mBaseObj.SetMatrix(cMath_MatrixRotateZ(-cMath_PiDiv2));
+        BunkerVRApplyCylinder(mesh); BunkerVREmptyCases(mesh);
+        ok = mvBulletChambers[0].mState == eBulletChamberState_Empty &&
+            mvBulletChambers[1].mState == eBulletChamberState_Unspent && mlBunkerVREjected == 1 && ok;
+        BunkerVREmptyCases(mesh); ok = mlBunkerVREjected == 1 && ok;
+        tString caseName = "BunkerVR_Eject_" + mBaseObj.GetName() + "_" + cLux_VR_GetEpoch() + "_1";
+        cLuxProp@ casing = cast<cLuxProp>(cLux_GetCurrentMap().GetEntityByName(caseName));
+        ok = casing !is null && casing.GetMainBody() !is null && ok;
+        if (casing !is null)
+        {
+            ok = casing.GetMainBody().GetMass() > 0.f && casing.GetMainBody().GetGravity() &&
+                !casing.GetMainBody().GetCollide() && !casing.GetScriptableIsSaved() &&
+                !casing.GetMainBody().GetScriptableIsSaved() && casing.GetInteractionDisabled() && ok;
+            cLux_GetCurrentMap().DestroyEntity(casing);
+        }
+        mBaseObj.SetMatrix(original); mlBunkerVRCylinderPhase = 0; BunkerVRApplyCylinder(mesh);
+        for (uint i=0;i<states.length();++i) mvBulletChambers[i].mState = eBulletChamberState(states[i]);
+        MapTransfer_SaveState_Gun(savedChamber, savedAngle, savedStates);
+        MapTransfer_SaveState_GunMechanism(savedPhase,savedTime);
+        cScript_SetGlobalReturnBool(ok);
+    }
+
+    // R37 debug 2a item 7 (test sessions only): every chamber live (documented state injection,
+    // so a history can fire several live shots from one grip without the loading history).
+    void _Global_BunkerVRTestCylinder()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!(cLux_VR_RoundSaveProbe() || cLux_VR_PhysicalSourceSessionActive()) || !BunkerVRControlsThisWeapon())return;
+        for(uint i=0;i<mvBulletChambers.length();++i)mvBulletChambers[i].mState=eBulletChamberState_Unspent;
+        Save();
+        UpdateBulletVisibility();
+        cScript_SetGlobalReturnBool(mvBulletChambers.length()>0);
+    }
+    // Private test hook (inert outside private test sessions): R88d ":u3holster:open" / ":u3holster:opening"
+    // leave the cylinder open (arg 0 = 2, as a finished opening swing) or mid-swing (arg 0 = 1, the
+    // 1828 headset state "phase=1"), so the holster release must close it. State injection only; the
+    // opening itself is covered by the flick histories (cylinderswing).
+    void _Global_BunkerVRTestOpenCylinder()
+    {
+        cScript_SetGlobalReturnBool(false);
+        int want=cScript_GetGlobalArgInt(0);
+        if(!cLux_VR_PhysicalSourceSessionActive() || !BunkerVRControlsThisWeapon() || !mbBunkerVRCylinderOwned ||
+           mlBunkerVRCylinderEpoch!=cLux_VR_GetEpoch() || mlBunkerVRCylinderPhase!=0 || (want!=1 && want!=2))return;
+        if (mlCylinderRotationsQueued > 0) RotateCylinder(true, false);
+        mlCylinderRotationsQueued = 0;mlCylinderStepsToWantedChamber = 0;
+        mfExtraCylinderAngle = 0.f;mfBunkerVRCloseIndexAngle = 0.f;
+        mlBunkerVRCylinderPhase=want;mfBunkerVRCylinderTime=0.f;mfBVRMotionStart=-1.f;
+        Save();
+        cScript_SetGlobalReturnBool(true);
+    }
+    void _Global_BunkerVRMechanicalReady()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRControlsThisWeapon() &&
+            mlBunkerVRCylinderEpoch == cLux_VR_GetEpoch() &&
+            mbBunkerVRCylinderOwned && mlBunkerVRCylinderPhase == 0 && !mbBunkerVRBalancing);
+    }
+    void _Global_BunkerVRCanHolster()
+    {
+        cScript_SetGlobalReturnBool(!mbBunkerVRBalancing && (!mbBunkerVRCylinderOwned || mlBunkerVRCylinderEpoch != cLux_VR_GetEpoch() || mlBunkerVRCylinderPhase == 0));
+    }
+    // R18 (user 2026-11-12: "Close it, then holster"): an open or moving
+    // cylinder is closed through its own close path (opening finished, then
+    // the push-closed action, with its sounds and chamber alignment), so the
+    // holster accepts the revolver in any cylinder state. Chambers and ammo are
+    // unchanged; nothing fires or ejects.
+    bool BunkerVRCloseForHolster()
+    {
+        // R88i (audit: a revolver released into the hip holster while finger-balancing was refused here and fell
+        // through to a world drop of the kept gun): mbBunkerVRBalancing is the previous update's copy. The balance
+        // lives on the gun's gameplay hold, so once the hand has let go at the holster it is over; refresh it.
+        if(mbBunkerVRBalancing)mbBunkerVRBalancing=cLux_VR_RevolverBalance(cLux_VR_GetEpoch(),mBaseObj.GetID(),false);
+        if(mbBunkerVRBalancing)return false;
+        // R88l (audit finding 2): a deferred alignment (mbBVRCapturePending) left behind by the holster/native
+        // put-away kept the native capture consumed for that round ticket (round_insertion.h consumed_), so after a
+        // redraw the same round could never be captured again. Cancel it (and its native capture) here.
+        BunkerVRCapturePendingClear(true);
+        if(!mbBunkerVRCylinderOwned || mlBunkerVRCylinderEpoch!=cLux_VR_GetEpoch() || mlBunkerVRCylinderPhase==0)return true;
+        // R88d (user on 1828: "when I released grip [at the holster], it dropped. Also, the cylinder
+        // opened"; hpl.log "delayed cylinder: phase=1 ... holdingSide=2"): the R18 close stepped
+        // BunkerVRUpdateCylinder in a loop. On the physical revolver that update needs a holding hand
+        // (the release path has none) and a Newton-driven cylinder reaching its end pose (physics does
+        // not step inside this call), so an open or swinging cylinder never closed and the revolver
+        // was dropped instead of holstered. The holster now commits the close itself: the native
+        // close indexing (BunkerVRIndexOnClose, as action 3 does; a closing swing already indexed),
+        // the close sound, closed state saved. Chambers and ammunition are unchanged.
+        // R88i audit: a seat travel still playing ends (its ReloadEnd step) before the close indexing.
+        // R88l (audit finding 4): a closing swing (phase 3) already played the close foley, the indexing and the
+        // series end when it started (BunkerVRCylinderAction); only its end-of-travel reload_close remains.
+        bool closingSwing=mlBunkerVRCylinderPhase==3;
+        if(mlBunkerVRCylinderPhase==1 || mlBunkerVRCylinderPhase==2){BunkerVRSeatVisualEnd();BunkerVRIndexOnClose();}
+        mlBunkerVRCylinderPhase=0;mfBunkerVRCylinderTime=0.f;mfBunkerVRCloseIndexAngle=0.f;mfBunkerVRTurnTravel=0.f;
+        BunkerVRSeriesEnd();   // R88k: native EndReload precedes the close
+        BunkerVRMechanicalSound("weapons/revolver/reload_close");
+        if(!closingSwing)BunkerVRBodyFoley("close","close");
+        Save();
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh !is null)BunkerVRApplyCylinder(mesh);
+        return true;
+    }
+    void _Global_BunkerVRCloseForHolster()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRCloseForHolster());
+    }
+
+    void BunkerVRCylinderAction(uint action)
+    {
+        if(!BunkerVRManualWeaponAllowed())return;
+        uint holdingSide=cLux_VR_GunPhysicalHand(cLux_VR_GetEpoch(),0);
+        if(holdingSide>1)return;
+        if (mlBunkerVRCylinderPhase == 0 && (action == 1 || action == 4 || action == 5))
+        {
+            // Complete the preceding shot's logical rotation once. Opening never
+            // selects a different chamber; closing indexes like native (R36).
+            if (mlCylinderRotationsQueued > 0) RotateCylinder(true, false);
+            mlCylinderRotationsQueued = 0;
+            mlCylinderStepsToWantedChamber = 0;
+            mfExtraCylinderAngle = 0.f;
+            mfBunkerVRCloseIndexAngle = 0.f;
+            mlBunkerVRCylinderPhase = 1;
+            mfBVRMotionStart=cEngine_GetGameTime();
+            mfBunkerVRCylinderTime = 0.f;
+            mlBunkerVRCylinderHand = action == 1 ? 1-holdingSide : holdingSide;
+            BunkerVRSeriesReset();   // R88k: a new open cycle, a new reload series
+            BunkerVRMechanicalSound("weapons/revolver/cylinder_release_lever");
+            BunkerVRBodyFoley("open","open");
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), mlBunkerVRCylinderHand, 1);
+            Save();
+        }
+        else if (mlBunkerVRCylinderPhase == 2 && (action == 2 || action == 3))
+        {
+            mfBunkerVRTurnTravel=0.f;
+            mlBunkerVRCylinderPhase = 3;
+            mfBVRMotionStart=cEngine_GetGameTime();
+            mfBunkerVRCylinderTime = 0.f;
+            // R88i audit (Guns, "round committed after the close indexing"): a round seated within the
+            // 0.18 s seat travel ran its ReloadEnd step (SEAT_END) AFTER this indexing and turned the live
+            // round away from the hammer. Finish that travel first, as native ReloadEnd precedes
+            // CloseCylinder; no round is captured or committed while closing (BunkerVRTryInsertRound).
+            BunkerVRSeatVisualEnd();
+            BunkerVRIndexOnClose();
+            BunkerVRSeriesEnd();   // R88k: native EndReload precedes the close
+            BunkerVRBodyFoley("close","close");
+            mlBunkerVRCylinderHand = action == 2 ? 1-holdingSide : holdingSide;
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), mlBunkerVRCylinderHand, 1);
+            Save();
+        }
+    }
+
+    bool BunkerVRApplyCylinder(cMeshEntity@ mesh)
+    {
+        cBoneState@ cylinder = mesh.GetBoneStateFromName("j_cylinder");
+        cBoneState@ release = mesh.GetBoneStateFromName("j_release");
+        if (cylinder is null || release is null) return false;
+        bool closing = mlBunkerVRCylinderPhase == 0 || mlBunkerVRCylinderPhase == 3;
+        float progress = 1.f;
+        if (mlBunkerVRCylinderPhase == 1 || mlBunkerVRCylinderPhase == 3)
+        {
+            float duration = cLux_VR_RevolverDuration(closing);
+            if (!(duration > 0.f)) return false;
+            progress = cMath_Clamp(mfBunkerVRCylinderTime / duration, 0.f, 1.f);
+        }
+        cMatrixf cylinderPose = cMatrixf_Identity, releasePose = cMatrixf_Identity;
+        // Native OnPostUpdate advances a chamber seek continuously before it
+        // commits the next index. Preserve that same intermediate angle when
+        // physics owns the bone; do not jump only at RotateCylinder commits.
+        float physicalAngle=mfCylinderAngle-mfExtraCylinderAngle+mfBunkerVRTurnTravel-BunkerVRCloseIndexRemaining(progress);
+        if (!cLux_VR_RevolverPose(closing, progress, physicalAngle, cylinderPose, releasePose)) return false;
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent")
+        {
+            // Native skeleton physics renders the actual linked bodies. This
+            // callback supplies motor targets only; it must not overwrite the
+            // collision-resolved cylinder/release bone transforms afterwards.
+            if(!cLux_VR_DriveRevolverCarrierCylinder(cLux_VR_GetEpoch(),mBaseObj.GetID(),
+                cylinderPose,releasePose))return false;
+        }
+        else
+        {
+            cylinder.SetUsePreTransform(false);
+            cylinder.SetMatrix(cylinderPose);
+            release.SetMatrix(releasePose);
+        }
+        for (uint i=0; i<mvBulletChambers.length(); ++i)
+        {
+            cBoneState@ bullet = mesh.GetBoneStateFromName(mvBulletChambers[i].msBoneName);
+            if (bullet !is null) bullet.SetMatrix(mvBulletChambers[i].mtxDefaultLocalTransform);
+        }
+        SetReloadBulletVisible(false);
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        return true;
+    }
+
+    bool BunkerVRCylinderReachedEndpoint(bool closing)
+    {
+        if(mBaseObj.GetFileName()!="entities/bunker_vr/weapons/revolver_physical.ent")return true;
+        cMatrixf cylinderPose=cMatrixf_Identity,releasePose=cMatrixf_Identity;
+        if(!cLux_VR_RevolverPose(closing,1.f,mfCylinderAngle-mfExtraCylinderAngle,cylinderPose,releasePose))return false;
+        return cLux_VR_RevolverCarrierCylinderAtPose(cLux_VR_GetEpoch(),mBaseObj.GetID(),
+            cylinderPose,releasePose);
+    }
+
+    int BunkerVRRoundCaptureChamber()
+    {
+        if(mfBunkerVRSeatTime>=0.f)return -1;
+        int current=GetCurrentChamberId();
+        if(current<0 || uint(current)>=mvBulletChambers.length())return -1;
+        // A round approaches the top socket. Capture can index an empty
+        // chamber into that position if the top one is currently occupied.
+        for(uint i=0;i<mvBulletChambers.length();++i)
+            if(mvBulletChambers[i].mState==eBulletChamberState_Empty)return current;
+        return -1;
+    }
+    // R88k (1855a tr-insertroundleft run 2): a capture at an OCCUPIED top chamber turns the cylinder to the next
+    // empty one (BunkerVRTryInsertRound). The aligned round was then measured against that chamber's bone while it
+    // was still turning toward the top, its travel read 0, the alignment dropped and the round was captured again.
+    // R88k (1856a): aligning the round on the captured top socket while the chamber turned drew it across the
+    // passing chambers (7 mm off axis, into the cylinder). The round now stays the held (colliding) round in the
+    // hand until the indexed chamber has arrived at the top (BunkerVRCylinderReachedEndpoint: immediate on the
+    // non-physical revolver, the physical carrier's cylinder at the committed angle); the alignment then begins on
+    // that chamber's own socket from the SAME native capture (round_insertion.h beginTravel needs only consumed_),
+    // so no second capture. Bounded: 1 s, then the native capture is cancelled and the round may be captured again.
+    [nosave] bool mbBVRCapturePending=false;
+    [nosave] int mlBVRCapturePendingChamber=-1;
+    [nosave] uint64 mlBVRCapturePendingTicket=0,mlBVRCapturePendingEpoch=0;
+    [nosave] uint mlBVRCapturePendingStart=0;
+    void BunkerVRCapturePendingBegin(int chamber,uint64 ticket)
+    {
+        mbBVRCapturePending=true;mlBVRCapturePendingChamber=chamber;mlBVRCapturePendingTicket=ticket;
+        mlBVRCapturePendingEpoch=cLux_VR_GetEpoch();mlBVRCapturePendingStart=cSystem_GetApplicationTime();
+    }
+    void BunkerVRCapturePendingClear(bool cancelNative)
+    {
+        if(mbBVRCapturePending && cancelNative && mlBVRCapturePendingEpoch==cLux_VR_GetEpoch())
+            cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(),false);
+        mbBVRCapturePending=false;mlBVRCapturePendingChamber=-1;mlBVRCapturePendingTicket=0;mlBVRCapturePendingEpoch=0;
+    }
+    // 0: nothing pending; 1: waiting (or just cancelled): the caller returns; 2: arrived, socket = the chamber's own socket.
+    uint BunkerVRCapturePendingStep(cMeshEntity@ mesh,bool open,uint64 ticket,cMatrixf &out socket)
+    {
+        socket=cMatrixf_Identity;
+        if(!mbBVRCapturePending)return 0;
+        int c=mlBVRCapturePendingChamber;
+        cBoneState@ bone=c>=0 && c<int(mvBulletChambers.length()) && mesh !is null?mesh.GetBoneStateFromName(mvBulletChambers[c].msBoneName):null;
+        if(mlBVRCapturePendingEpoch!=cLux_VR_GetEpoch() || ticket!=mlBVRCapturePendingTicket || !open || bone is null ||
+           mvBulletChambers[c].mState!=eBulletChamberState_Empty || cSystem_GetApplicationTime()-mlBVRCapturePendingStart>1000)
+        {BunkerVRCapturePendingClear(true);return 1;}
+        if(!BunkerVRCylinderReachedEndpoint(false) || !cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(),socket))return 1;
+        return 2;
+    }
+    void BunkerVRRevolverHints(cMeshEntity@ mesh,float dt,int oldPhase,int oldLive)
+    {
+        if(dt<=0.f || mesh is null || !BunkerVRManualWeaponAllowed() || mbBunkerVRBalancing)return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        uint side=cLux_VR_GunPhysicalHand(epoch,0);
+        if(side>=2)return;
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null)return;
+        int capture=mbBunkerVRRoundAligned?mlBunkerVRRoundChamber:BunkerVRRoundCaptureChamber();
+        tString chamber=capture>=0 && uint(capture)<mvBulletChambers.length()?mvBulletChambers[capture].msBoneName:"j_cylinder";
+        bool rounds=ItemType_GetCountInInventory("Ammunition")>0;
+        bool open=mlBunkerVRCylinderPhase==2;
+        bool closed=mlBunkerVRCylinderPhase==0;
+        int live=GetUnspentBulletCount();
+        tID target=mesh.GetID();
+        if(open || oldPhase==2)
+            cLux_VR_AmmoInspection(epoch,side,target,false,open?live:-1,open?ItemType_GetCountInInventory("Ammunition"):0);
+        handler.BunkerVRHintOffer(dt,epoch,side,"revolver_open",target,"j_cylinder",cVector3f_Zero,
+            closed && rounds && live<int(mvBulletChambers.length()),false,oldPhase==1 && open);
+        handler.BunkerVRHintOffer(dt,epoch,side,"revolver_close",target,"j_cylinder",cVector3f_Zero,
+            open && (!rounds || live==int(mvBulletChambers.length())),false,oldPhase==3 && closed);
+        handler.BunkerVRHintOffer(dt,epoch,side,"revolver_load",target,chamber,cVector3f_Zero,
+            open && rounds && capture>=0,mbBunkerVRRoundAligned,live>oldLive);
+    }
+    void BunkerVRUpdateCylinder(cMeshEntity@ mesh, float timeStep)
+    {
+        if (mesh is null) return;
+        if (!BunkerVRControlsThisWeapon())
+        {
+            if (mbBunkerVRCylinderOwned) UpdateCylinderRotation(0.f);
+            mbBunkerVRCylinderOwned = false;
+            mbBunkerVRBalancing=false;
+            mlBunkerVRCylinderEpoch = 0;
+            mlBunkerVRCylinderHand = 2;
+            mfBunkerVRTurnTravel=0.f;
+            mlBVRSupportEpoch=0;   // R88k: a later hold adopts its two-hand state silently
+            // R88l (finding 2): no longer this weapon's: drop a deferred alignment. Its native capture is left to the
+            // native stale-capture expiry (round_insertion.h): another weapon may own the native travel by now.
+            BunkerVRCapturePendingClear(false);
+            return;
+        }
+        uint64 epoch = cLux_VR_GetEpoch();
+        bool permitted=BunkerVRManualWeaponAllowed();
+        mbBunkerVRBalancing=cLux_VR_RevolverBalance(epoch,mBaseObj.GetID(),permitted && mlBunkerVRCylinderPhase==0);
+        if (!mbBunkerVRCylinderOwned || mlBunkerVRCylinderEpoch != epoch)
+        {
+            mlBunkerVRCylinderEpoch = epoch;
+            BunkerVRRestoreCylinder(mlBunkerVRCylinderPhase,mfBunkerVRCylinderTime);
+            mlBunkerVRCylinderHand = 2;
+            mbBunkerVRCylinderOwned = true;
+        }
+        uint holdingSide=cLux_VR_GunPhysicalHand(epoch,0);
+        if((mlBunkerVRCylinderPhase==1 || mlBunkerVRCylinderPhase==3) &&
+            mfBVRMotionStart>=0.f && mlBVRSlowSwingReports<8 && cEngine_GetGameTime()-mfBVRMotionStart>.75f){
+            LogNewLine("BunkerVR delayed cylinder: phase="+mlBunkerVRCylinderPhase+" elapsed="+(cEngine_GetGameTime()-mfBVRMotionStart)+
+                " clip="+mfBunkerVRCylinderTime+" duration="+cLux_VR_RevolverDuration(mlBunkerVRCylinderPhase==3)+
+                " permitted="+permitted+" holdingSide="+holdingSide);
+            ++mlBVRSlowSwingReports;mfBVRMotionStart=-1.f;
+        }
+        BunkerVRSupportFoley(epoch,holdingSide);
+        if(holdingSide>1)return;
+        if(mlBunkerVRCylinderHand>1)mlBunkerVRCylinderHand=holdingSide;
+        bool leftFree = Item_GetHeldType(eItemHandlerHand_Left) == "" &&
+            cLux_VR_HeldGripTicket(epoch, 1-holdingSide) == 0;
+        iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if (handler is null || handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "Ammunition") != 0) leftFree = false;
+        if (!BunkerVRApplyCylinder(mesh)) return;
+        cMatrixf contactFrame=cMatrixf_Identity;
+        cNode3D@ cylinderParent=mesh.GetBoneStateFromName("j_cylinder").GetParent();
+        if (cylinderParent !is null && cLux_VR_WeaponSocketFrame(mesh.GetBoneStateFromName("j_cylinder").GetWorldMatrix(),contactFrame))
+            cLux_VR_CylinderContact167(epoch,mBaseObj.GetID(),cylinderParent.GetWorldMatrix(),contactFrame,
+                permitted && leftFree && cLux_VR_InteractionEnabled());
+        if (permitted && timeStep > 0.f && timeStep <= .1f &&
+            (mlBunkerVRCylinderPhase == 1 || mlBunkerVRCylinderPhase == 3))
+        {
+            bool closing=mlBunkerVRCylinderPhase==3;
+            float previousTime=mfBunkerVRCylinderTime;
+            float duration=cLux_VR_RevolverDuration(closing),accepted=0.f;
+            cNode3D@ parent=mesh.GetBoneStateFromName("j_cylinder").GetParent();
+            if (duration>0.f && parent !is null &&
+                cLux_VR_CylinderTravel167(epoch,mBaseObj.GetID(),closing,
+                    cMath_Clamp(mfBunkerVRCylinderTime/duration,0.f,1.f),
+                    cMath_Clamp((mfBunkerVRCylinderTime+timeStep)/duration,0.f,1.f),
+                    mfCylinderAngle-mfExtraCylinderAngle-BunkerVRCloseIndexRemaining(mfBunkerVRCylinderTime/duration),parent.GetWorldMatrix(),accepted))
+                mfBunkerVRCylinderTime=accepted*duration;
+            if (mfBunkerVRCylinderTime >= cLux_VR_RevolverDuration(mlBunkerVRCylinderPhase == 3) &&
+                BunkerVRCylinderReachedEndpoint(mlBunkerVRCylinderPhase == 3))
+            {
+                BunkerVRMechanicalSound(mlBunkerVRCylinderPhase == 3 ?
+                    "weapons/revolver/reload_close" : "weapons/revolver/reload_open");
+                mlBunkerVRCylinderPhase = mlBunkerVRCylinderPhase == 1 ? 2 : 0;
+                mfBunkerVRCylinderTime = 0.f;
+                mfBunkerVRCloseIndexAngle = 0.f;
+                Save();
+                cLux_VR_WeaponFeedback(epoch, mlBunkerVRCylinderHand, 2);
+            }
+            // No per-update Save() during the swing (1078 defect #7: a full
+            // gun checkpoint and item-data copy every update). Phase entry and
+            // exit save; a mid-swing load restores the saved phase and replays it.
+        }
+        if (!BunkerVRApplyCylinder(mesh) || !cLux_VR_InteractionEnabled()) return;
+        if(permitted)BunkerVREmptyCases(mesh);
+        cMatrixf weapon = mBaseObj.GetMatrix(), release = cMatrixf_Identity, cylinder = cMatrixf_Identity;
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent" &&
+           !cLux_VR_ReadRevolverCarrierPose(epoch,mBaseObj.GetID(),weapon))return;
+        // The entity is already metre-space and rigid. Only bone matrices
+        // retain the .01 skeleton basis that WeaponSocketFrame removes.
+        if (!cLux_VR_WeaponSocketFrame(mesh.GetBoneStateFromName("j_release").GetWorldMatrix(), release) ||
+            !cLux_VR_WeaponSocketFrame(mesh.GetBoneStateFromName("j_cylinder").GetWorldMatrix(), cylinder)) return;
+        uint turnAudio=0;
+        // R88j (1850j tr-insertroundleft at 120 Hz: the loading hand, opened at the cylinder right after the commit,
+        // spun it during the 0.18 s seat travel; the travelling round, placed per update from the chamber bone, was
+        // drawn up to 1 mm off the spinning chamber). As while the round is aligned (leftFree), a round still
+        // entering its chamber blocks the cylinder: no hand turn until it is seated.
+        int turn=cLux_VR_CylinderTurn(epoch,mBaseObj.GetID(),permitted && leftFree &&
+            mlBunkerVRCylinderPhase==2 && mfBunkerVRSeatTime<0.f,weapon,cylinder,mfBunkerVRTurnTravel,turnAudio);
+        // R88i (audit: a slap-spin replayed the full spin recording and the cloth cue at EVERY coasting detent, up to
+        // 15 overlapping copies; native plays one of each per spin): the spin sound once when the slap starts the
+        // spin (turnAudio 2, cylinder_gesture.h), one cloth cue per manual detent (1), nothing for coasting detents.
+        // R88k (decision): a hand slap is a free spin of the open cylinder, which natively is the check-open's
+        // free-spin recording (revolver_hand.ent gun_bullet_check_open sound_spin cylinder_check_spin, t .86, the
+        // ~880 deg spin of j_cylinder; no clothing event belongs to that spin: the clip's clothing/open is the open
+        // at t 0). Once per spin, as before. cylinder_spin (native reload_cylinder_spin, a one-chamber index) stays
+        // for capture/indexing turns (BunkerVRSeriesCapture).
+        if(turnAudio==2)BunkerVRMechanicalSound("weapons/revolver/cylinder_check_spin");
+        else if(turnAudio==1)BunkerVRMechanicalSound("weapons/revolver/clothing/cylinder_turn");
+        if(turn!=0)
+        {
+            // A single display update may span several native detents.
+            int count=turn<0?-turn:turn;
+            for(int i=0;i<count;++i)RotateCylinder(turn<0,false);
+            // R88l (audit finding 6): the strong off-hand pulse belongs to a detent the hand drives (manual turn,
+            // turnAudio 1) or to the slap that starts a spin (2). A coasting detent (0) may come after that hand has
+            // left: a weak tick on the gun hand instead (up to 15 per spin).
+            if(turnAudio!=0)cLux_VR_WeaponFeedback(epoch,1-holdingSide,2);
+            else cLux_VR_WeaponFeedback(epoch,holdingSide,1);
+            Save();
+        }
+        // R88l (audit finding 6): while finger-balancing, the gesture is given no permission at all (no native
+        // acceptance that the script then drops). Honouring an open flick there would leave phase 0, which ends the
+        // balance permission, and the native balance then releases the gun from the finger (native_physics.cpp
+        // sampleRevolverBalance: fingerBalance && !eligible returns squeeze 0); the flourish roll itself also reads
+        // as a flick. After the balance a flick needs the usual settle, as after any refused one.
+        uint action = cLux_VR_CylinderAction(epoch, mBaseObj.GetID(), mlBunkerVRCylinderPhase == 2,
+            mlBunkerVRCylinderPhase == 1 || mlBunkerVRCylinderPhase == 3, leftFree, weapon, release, cylinder,
+            permitted && !mbBunkerVRBalancing);
+        if(!mbBunkerVRBalancing)BunkerVRCylinderAction(action);
+    }
+    void BunkerVRUpdateAuxParts(cMeshEntity@ mesh)
+    {
+        if(mesh is null || !mbBunkerVRCarrierActivated ||
+           mBaseObj.GetFileName()!="entities/bunker_vr/weapons/revolver_physical.ent")return;
+        array<tString> names={"gun_shot_1","gun_shot_2","gun_shot_3","gun_shot_empty","gun_bullet_check_open","gun_bullet_check_idle","gun_bullet_check_close","gun_reload_add_bullet","gun_reload_cylinder_spin","gun_reload_end","gun_reload_remove_bullets","gun_reload_start"};
+        uint64 epoch=cLux_VR_GetEpoch();
+        uint64 token=cLux_VR_BeginRevolverAux(epoch,mBaseObj.GetID(),
+            mbBunkerVRCarrierAnimationNormalize,mbBunkerVRCarrierLayerNormalize);
+        if(token==0)return;
+        // Preserve native animation enumeration order for quaternion sums.
+        for(int i=0;i<mesh.GetAnimationStateNum();++i)
+        {
+            cAnimationState@ state=mesh.GetAnimationState(i);
+            if(state is null)return;
+            if(!state.IsActive() || state.GetWeight()<=0.f)continue;
+            int clip=-1;
+            for(uint j=0;j<names.length();++j)if(state.GetName()==names[j]){clip=int(j);break;}
+            if(clip<0 || !cLux_VR_AddRevolverAux(epoch,mBaseObj.GetID(),token,uint(clip),
+                state.GetTimePosition(),state.GetWeight(),state.IsLooping()))return;
+        }
+        cLux_VR_CommitRevolverAux(epoch,mBaseObj.GetID(),token);
+    }
+
+    void BunkerVRUpdateTrigger(cMeshEntity@ mesh, bool updateRoot=true)
+    {
+        if(mesh is null || !BunkerVRControlsThisWeapon())return;
+        cMatrixf pose=cMatrixf_Identity;
+        if(!cLux_VR_WeaponTriggerPose(cLux_VR_GetEpoch(),0,pose))return;
+        cBoneState@ trigger=mesh.GetBoneStateFromName("j_trigger");
+        if(trigger is null)return;
+        // The callback runs after native animation. Keep the native node
+        // active/pre-transform properties; simply stop overriding on exit.
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent")
+        {
+            if(!cLux_VR_DriveRevolverCarrierBone(cLux_VR_GetEpoch(),mBaseObj.GetID(),4,pose))return;
+        }
+        else if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent")
+        {
+            if(!cLux_VR_DriveShotgunCarrierBone(cLux_VR_GetEpoch(),mBaseObj.GetID(),8,pose))return;
+        }
+        else trigger.SetMatrix(pose);
+        if(updateRoot)mesh.GetBoneStateRoot().UpdateMatrix(true);
+    }
+
+#endif
+#if BUNKER_VR
+
+    void _Global_BunkerVRReloadProbe()
+    {
+        if (!cLux_VR_WeaponStateProbe() || mBaseObj.GetName() !=
+            "BunkerVR_ReloadProbe_0_" + cLux_VR_GetEpoch()) return;
+        bool ok = true;
+        mlCylinderRotationsQueued = 0;
+        for (uint i=0; i<mvBulletChambers.length(); ++i) mvBulletChambers[i].mState = eBulletChamberState_Empty;
+        for (int chamber=0; chamber<6; ++chamber)
+        {
+            mlCurrentChamberId = chamber;
+            HandleEvent(eGunEvent_HideReloadBullet);
+            ok = ok && mvBulletChambers[chamber].mState == eBulletChamberState_Unspent &&
+                ItemType_GetCountInInventory("Ammunition") == 6-chamber;
+            HandleEvent(eGunEvent_HideReloadBullet); // Same occupied chamber.
+            ok = ok && ItemType_GetCountInInventory("Ammunition") == 6-chamber;
+        }
+        mvBulletChambers[5].mState = eBulletChamberState_Spent;
+        HandleEvent(eGunEvent_HideReloadBullet);
+        ok = ok && mvBulletChambers[5].mState == eBulletChamberState_Spent && ItemType_GetCountInInventory("Ammunition") == 1;
+        mvBulletChambers[5].mState = eBulletChamberState_Empty;
+        HandleEvent(eGunEvent_HideReloadBullet);
+        ok = ok && mvBulletChambers[5].mState == eBulletChamberState_Unspent && ItemType_GetCountInInventory("Ammunition") == 0;
+        mvBulletChambers[5].mState = eBulletChamberState_Empty;
+        HandleEvent(eGunEvent_HideReloadBullet);
+        ok = ok && mvBulletChambers[5].mState == eBulletChamberState_Empty && ItemType_GetCountInInventory("Ammunition") == 0;
+        cScript_SetGlobalReturnBool(ok);
+    }
+
+#endif
+	
+	void Init()
+	{
+		cScrPropWeapon_Base::Init();
+		
+		mlCurrentChamberId = 2;
+		mlCylinderStepsToWantedChamber = 0;
+		mlCylinderRotationsQueued = 0;
+		mfExtraCylinderAngle = 0.f;
+		mfCylinderAngle = 0.f;
+	
+		//////////////////
+		// Setup chambers
+		mvBulletChambers.resize(0);
+		
+		for (int i = 0; i < 6; ++i)
+		{
+			cBulletChamber bulletChamber;
+			bulletChamber.msMeshName = "Bullet_00" + i;
+			bulletChamber.msBoneName = "j_Bullet_00" + i;
+			bulletChamber.mState = eBulletChamberState_Empty;
+			
+			cBoneState@ pBone = mBaseObj.GetMeshEntity().GetBoneStateFromName(bulletChamber.msBoneName);
+			if (pBone !is null)
+			{
+				cMatrixf mtxRot = cMath_MatrixRotateX(cMath_RandRectf(-cMath_Pi, cMath_Pi));
+				bulletChamber.mtxDefaultLocalTransform = pBone.GetLocalMatrix();
+				bulletChamber.mtxDefaultLocalTransform = cMath_MatrixMul(bulletChamber.mtxDefaultLocalTransform, mtxRot);
+			}
+				
+			mvBulletChambers.push_back(bulletChamber);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// SAVE/LOAD
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void Save()
+	{
+#if BUNKER_VR
+        BunkerVRCommitPendingCylinderRotation();
+#endif
+		array<int> vChamberStates;
+		vChamberStates.resize(6);
+
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			vChamberStates[i] = int(mvBulletChambers[i].mState);
+		}
+		
+		MapTransfer_SaveState_Gun(mlCurrentChamberId, mfCylinderAngle, vChamberStates);
+#if BUNKER_VR
+        MapTransfer_SaveState_GunMechanism(mlBunkerVRCylinderPhase,mfBunkerVRCylinderTime);
+#endif
+#if BUNKER_VR
+        BunkerVRCheckpointHeldWeapon();
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	void Load()
+	{
+		array<int> vChamberStates;
+		int lTempChamber;
+		float fTempAngle;
+		MapTransfer_LoadState_Gun(lTempChamber, fTempAngle, vChamberStates);
+#if BUNKER_VR
+
+        uint phase=0;float time=0.f;
+        MapTransfer_LoadState_GunMechanism(phase,time);
+        BunkerVRRestoreCylinder(phase,time);
+        if(cLux_VR_MotionControlsActive())
+        {mlCylinderRotationsQueued=0;mlCylinderStepsToWantedChamber=0;mfExtraCylinderAngle=0.f;}
+#endif
+		
+		if(vChamberStates.size() == 0)
+			return;
+
+		mlCurrentChamberId = lTempChamber;
+		mfCylinderAngle = fTempAngle;
+
+		for (int i = 0; i < vChamberStates.size(); ++i)
+		{
+			mvBulletChambers[i].mState = eBulletChamberState(vChamberStates[i]);
+		}
+
+		UpdateBulletVisibility();
+	}
+
+
+	//------------------------------------------------------------
+
+	///////////////////////////////
+	// GLOBAL
+	///////////////////////////////
+
+	//------------------------------------------------------------
+	
+	void _Global_CopyFromItemEntity() override
+	{
+#if BUNKER_VR
+        BunkerVRCommitPendingCylinderRotation();
+#endif
+		cScrPropPickup::_Global_CopyFromItemEntity();
+		tString sSource = cScript_GetGlobalArgString(0);
+
+		cScript_SetGlobalArgInt(0, mlCurrentChamberId);
+		cScript_SetGlobalArgFloat(1, mfCylinderAngle);
+		
+		int lId = 2;
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+			cScript_SetGlobalArgInt(lId++, int(mvBulletChambers[i].mState));
+#if BUNKER_VR
+
+        cScript_SetGlobalArgInt(8,int(mlBunkerVRCylinderPhase));
+        cScript_SetGlobalArgFloat(9,mfBunkerVRCylinderTime);
+        cScript_SetGlobalArgBool(10,mbBunkerVRWeaponStateOwned);
+#endif
+
+		cScript_RunGlobalFunc(sSource, "cScrPropWeapon_Base", "_Global_CopyValues");
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_CopyValues() override
+	{
+		mlCurrentChamberId = cScript_GetGlobalArgInt(0);
+		mfCylinderAngle = cScript_GetGlobalArgFloat(1);
+				
+		int lId = 2;
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+			mvBulletChambers[i].mState = eBulletChamberState(cScript_GetGlobalArgInt(lId++));
+#if BUNKER_VR
+
+        BunkerVRRestoreCylinder(uint(cScript_GetGlobalArgInt(8)),cScript_GetGlobalArgFloat(9));
+        mbBunkerVRWeaponStateOwned=cScript_GetGlobalArgBool(10);
+        if(cLux_VR_MotionControlsActive())
+        {mlCylinderRotationsQueued=0;mlCylinderStepsToWantedChamber=0;mfExtraCylinderAngle=0.f;}
+#endif
+		
+		cScrPropWeapon_Base::_Global_CopyValues();
+	}
+
+	//------------------------------------------------------------
+	
+	void _Global_OnItemTakenOut() override
+	{	
+		cScrPropWeapon_Base::_Global_OnItemTakenOut();
+		
+		ForceCylinderRotationToFirstBullet();
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanFire() override
+	{
+		int lCurrentId = GetCurrentChamberId();		
+		bool bCanFire = mvBulletChambers[lCurrentId].mState == eBulletChamberState_Unspent;
+		
+		cScript_SetGlobalReturnBool(bCanFire);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetHasSpentBullets() override
+	{
+		bool bSpent = false;		
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			if (mvBulletChambers[i].mState == eBulletChamberState_Spent)
+			{
+				bSpent = true;
+				break;
+			}
+		}
+		
+		cScript_SetGlobalReturnBool(bSpent);
+	}
+	
+	//-----------------------------------------------------------
+	
+	void _Global_GetUnspentBulletCount()
+	{		
+		cScript_SetGlobalReturnInt(GetUnspentBulletCount());
+	}
+	
+	//-----------------------------------------------------------
+	
+	void _Global_LoadChamber()
+	{
+		int lChamber = cScript_GetGlobalArgInt(0);
+		if (lChamber == -1)
+			lChamber = GetCurrentChamberId();
+			
+		mvBulletChambers[lChamber].mState = eBulletChamberState_Unspent;
+		UpdateBulletVisibility();		
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCurrentChamberEmpty()
+	{
+		bool bEmpty = mvBulletChambers[GetCurrentChamberId()].mState == eBulletChamberState_Empty;
+		cScript_SetGlobalReturnBool(bEmpty);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetAnimationName() override
+	{
+		cScript_SetGlobalReturnString("gun_relaxed");
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// GENERAL
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep) override
+	{		
+		cScrPropWeapon_Base::OnPostUpdate(afTimeStep);
+		
+		//////////////////
+		// Move to wanted chamber!
+		if (mlCylinderStepsToWantedChamber > 0)
+		{
+			mfExtraCylinderAngle = cMath_IncreaseTo(mfExtraCylinderAngle, afTimeStep * cMath_PiMul2, gfGun_CylinderRotationStep);
+			
+			//////////////////
+			// Rotated one step, update cylinder!
+			if (mfExtraCylinderAngle >= gfGun_CylinderRotationStep)
+			{
+				RotateCylinder(true, false);		
+				
+				mfExtraCylinderAngle = 0.f;
+				--mlCylinderStepsToWantedChamber;
+			}
+		}
+		
+		//////////////////
+		// Update rotation
+		float fAngleAdd = -mfExtraCylinderAngle;
+		UpdateCylinderRotation(fAngleAdd);
+#if BUNKER_VR
+        if(BunkerVRControlsThisWeapon())BunkerVRUpdateTrigger(mBaseObj.GetMeshEntity(),false);
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnAfterAnimationUpdate(cMeshEntity@ apFunctions, float afTimeStep) override
+	{
+		cScrPropWeapon_Base::OnAfterAnimationUpdate(apFunctions, afTimeStep);
+		
+		//////////////////
+		// Update empty bullets anim
+		cAnimationState@ pState = mBaseObj.GetMeshEntity().GetAnimationStateFromName(gsGun_RemoveBulletsAnim);
+		if (pState !is null)
+		{
+			for (int i = 0; i < mvBulletChambers.size(); ++i)
+			{
+				//////////////////
+				// Skip if bullet is spent!
+				cBoneState@ pBullet = apFunctions.GetBoneStateFromName(mvBulletChambers[i].msBoneName);
+				
+				if (pBullet is null) 
+					continue;
+				if (mvBulletChambers[i].mState == eBulletChamberState_Spent) 
+					continue;			
+				
+				//////////////////
+				// Unspent bullet -- it shoud stay in place!
+				pBullet.SetMatrix(mvBulletChambers[i].mtxDefaultLocalTransform);
+			}
+		}
+#if BUNKER_VR
+
+        BunkerVRUpdateAuxParts(apFunctions);
+        int bvrPriorPhase=mlBunkerVRCylinderPhase,bvrPriorLive=GetUnspentBulletCount();
+        BunkerVRUpdateCylinder(apFunctions,afTimeStep);
+        BunkerVRTryInsertRound(apFunctions);
+        BunkerVRRevolverHints(apFunctions,afTimeStep,bvrPriorPhase,bvrPriorLive);
+        BunkerVRUpdateTrigger(apFunctions);
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnRecieveMessage(int alMessageId, cLuxEntityMessageData @apData) override
+	{
+		cScrPropWeapon_Base::OnRecieveMessage(alMessageId, apData);
+		
+		/////////////////
+		// Animation over
+		if (alMessageId == eLuxEntityMessage_AnimationOver)
+		{
+			/////////////////
+			// Update rotation
+			if (mlCylinderRotationsQueued > 0)
+				RotateCylinder(true, false);
+			
+			mlCylinderRotationsQueued = 0;
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void HandleEvent(eGunEvent aEvent) override
+	{
+#if BUNKER_VR
+        if (BunkerVRControlsThisWeapon() && (aEvent == eGunEvent_HideReloadBullet || aEvent == eGunEvent_ShowReloadBullet || aEvent == eGunEvent_EmptyBullets || aEvent == eGunEvent_ReloadEnd || aEvent == eGunEvent_Spin || aEvent == eGunEvent_OpenCylinder || aEvent == eGunEvent_CloseCylinder || aEvent == eGunEvent_AlignCylinderForReload)) return;
+#endif
+#if BUNKER_VR
+
+        if (aEvent == eGunEvent_HideReloadBullet)
+        {
+            int chamber = GetCurrentChamberId();
+            if (chamber < 0 || chamber >= int(mvBulletChambers.length()) ||
+                mvBulletChambers[chamber].mState != eBulletChamberState_Empty) return;
+            if (!BunkerVR_TakeLooseRound("Ammunition")) return;
+            mvBulletChambers[chamber].mState = eBulletChamberState_Unspent;
+            UpdateBulletVisibility();
+            return;
+        }
+
+#endif
+		cScrPropWeapon_Base::HandleEvent(aEvent);
+		
+		//////////////////
+		// Fire anim started!
+		if (aEvent == eGunEvent_FireStart)
+		{
+			//////////////////
+			// Mark current bullet as spent
+			int lCurrentId = GetCurrentChamberId();
+			if (mvBulletChambers[lCurrentId].mState == eBulletChamberState_Unspent)
+				mvBulletChambers[lCurrentId].mState = eBulletChamberState_Spent;
+				
+			//////////////////
+			// Rotation hasn't had a chance to update since last fire, do it now!
+			if (mlCylinderRotationsQueued > 0)
+				RotateCylinder(true, false);
+			
+			++mlCylinderRotationsQueued;
+#if BUNKER_VR
+            if(cLux_VR_MotionControlsActive() && BunkerVRCarrierOwnsWeaponState())Save();
+#endif
+		}
+		
+		//////////////////
+		// Show reload bullet
+		else if (aEvent == eGunEvent_ShowReloadBullet)
+		{
+			SetReloadBulletVisible(true);
+		}
+			
+		//////////////////
+		// Bullets were emptied!
+		else if (aEvent == eGunEvent_EmptyBullets)
+		{
+			//////////////////
+			// Hide emptied bullets
+			for (int i = 0; i < mvBulletChambers.size(); ++i)
+			{
+				if (mvBulletChambers[i].mState == eBulletChamberState_Spent)
+					mvBulletChambers[i].mState = eBulletChamberState_Empty;
+			}
+				
+			UpdateBulletVisibility();
+		}
+		
+		//////////////////
+		// Hide reload bullet and enable real one
+		else if (aEvent == eGunEvent_HideReloadBullet)
+		{
+			mvBulletChambers[GetCurrentChamberId()].mState = eBulletChamberState_Unspent;
+			UpdateBulletVisibility();	
+			
+			//////////////////
+			// Remove from inventory
+			tString sItem = ItemType_GetFirstInInventory("Ammunition");	
+			if (sItem != "")
+				Item_RemoveFromInventory(sItem);
+		}
+			
+		//////////////////
+		// Bullet was inserted!
+		else if (aEvent == eGunEvent_ReloadEnd)
+		{	
+			RotateCylinder(true, false);
+		}
+			
+		//////////////////
+		// Cylinder spun!
+		else if (aEvent == eGunEvent_Spin)
+		{
+			RotateCylinder(true, false);
+		}
+		
+		//////////////////
+		// Cylinder opened!
+		else if (aEvent == eGunEvent_OpenCylinder)
+		{
+#if BUNKER_VR
+            BunkerVRRestoreCylinder(2,0.f);
+#endif
+			//////////////////
+			// Rotate one step to the right to sync with the anims
+			if (mBaseObj.GetCurrentAnimationState() !is null)
+				RotateCylinder(false, true);
+		}
+		
+		//////////////////
+		// Cylinder needs to be rotated for reload
+		else if (aEvent == eGunEvent_AlignCylinderForReload)
+		{
+			// Rotate until the first empty or spent chamber is found
+			for (int i = 0; i < mvBulletChambers.length(); i++)
+			{
+				RotateCylinder(true, true);
+				cBulletChamber@ pCurrent = mvBulletChambers[GetCurrentChamberId()];
+				if (pCurrent.mState != eBulletChamberState_Unspent)
+					break;
+			}
+		}
+		
+		/////////////////
+		// Cylinder closed!
+		else if (aEvent == eGunEvent_CloseCylinder)
+		{
+#if BUNKER_VR
+            BunkerVRRestoreCylinder(0,0.f);
+#endif
+			/////////////////
+			// Get steps to wanted chamber
+			// (So all unspent chambers line up)
+			int lSteps = 0;
+			int lUnspentCount = GetUnspentBulletCount();
+			int lMaxId = mvBulletChambers.size() - 1;
+			int lCurrentId = GetCurrentChamberId();
+			int lPrevId = (lCurrentId + 1) % mvBulletChambers.size();
+			
+			while (lSteps < mvBulletChambers.size())
+			{
+				if (lCurrentId < 0) lCurrentId = lMaxId;
+				if (lPrevId < 0) 	lPrevId = lMaxId;	
+
+				cBulletChamber@ pCurrent = mvBulletChambers[lCurrentId];
+				cBulletChamber@ pPrev = mvBulletChambers[lPrevId];		
+				
+				if (lUnspentCount >= 2)
+				{
+					if (pCurrent.mState == eBulletChamberState_Unspent &&
+						(pPrev.mState == eBulletChamberState_Spent ||
+						 pPrev.mState == eBulletChamberState_Empty))
+					{
+						break;	
+					}
+				}
+				else
+				{
+					if (mvBulletChambers[lCurrentId].mState == eBulletChamberState_Unspent)
+					{
+						break;	
+					}
+				}
+				
+				--lCurrentId;
+				--lPrevId;
+				++lSteps;
+			}			
+			
+			/////////////////
+			// If we found a bullet, set up extra angle!
+			if (lSteps < mvBulletChambers.size())
+			{
+				mfExtraCylinderAngle = 0.f;
+				mlCylinderStepsToWantedChamber = lSteps;
+			}
+		}
+	}	
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPERS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void RotateCylinder(bool abLeft, bool abUpdateRotationInstantly)
+	{
+		//////////////////
+		// Adjust current chamber so it stays on top
+		mlCurrentChamberId += (abLeft ? -1 : 1);
+		
+		if (mlCurrentChamberId < 0)	
+			mlCurrentChamberId = mvBulletChambers.size() - 1;
+		else if (mlCurrentChamberId > mvBulletChambers.size() - 1) 
+			mlCurrentChamberId = 0;
+		
+		//////////////////
+		// Adjust angle
+		mfCylinderAngle += gfGun_CylinderRotationStep * (abLeft ? -1.f : 1.f);
+		mfCylinderAngle = mfCylinderAngle % cMath_PiMul2;
+		
+		//////////////////
+		// Update rotation?
+		if (abUpdateRotationInstantly)
+			UpdateCylinderRotation(0.f);
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetCurrentChamberId()
+	{
+		int lCurrentId = mlCurrentChamberId;
+		
+		//////////////////
+		// Make sure we get the right id if it rotation hasn't fully updated yet
+		if (mlCylinderRotationsQueued > 0)
+		{
+			--lCurrentId;
+			if (lCurrentId < 0)
+				lCurrentId = mvBulletChambers.size() - 1;
+		}
+		
+		return lCurrentId;
+	}
+	
+	//------------------------------------------------------------
+	
+	void UpdateCylinderRotation(float afAngleAdd)
+	{
+#if BUNKER_VR
+        // The physical carrier's cylinder is rendered by native skeleton
+        // physics. Native chamber bookkeeping still runs in OnPostUpdate.
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent")return;
+#endif
+		cBoneState@ pCylinder = mBaseObj.GetMeshEntity().GetBoneStateFromName("j_cylinder");
+		if (pCylinder !is null)
+		{
+			pCylinder.SetUsePreTransform(true);
+			pCylinder.SetPreTransform(cMath_MatrixRotateX(mfCylinderAngle + afAngleAdd));
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void UpdateBulletVisibility() override
+	{
+		//////////////////
+		// Only loaded bullets should be visible!
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			cSubMeshEntity@ pMeshEnt = mBaseObj.GetMeshEntity().GetSubMeshEntityName(mvBulletChambers[i].msMeshName);
+			if (pMeshEnt !is null)
+				pMeshEnt.SetVisible(mvBulletChambers[i].mState != eBulletChamberState_Empty);
+		}
+		
+		SetReloadBulletVisible(false);
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetReloadBulletVisible(bool abX)
+	{
+		cSubMeshEntity@ pMeshEnt = mBaseObj.GetMeshEntity().GetSubMeshEntityName(gsGun_ReloadBulletMesh);
+		if (pMeshEnt !is null)
+			pMeshEnt.SetVisible(abX);
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetUnspentBulletCount()
+	{
+		int lCount = 0;
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			if (mvBulletChambers[i].mState == eBulletChamberState_Unspent)
+				++lCount;
+		}
+		
+		return lCount;
+	}
+	
+	//------------------------------------------------------------
+	
+	bool GetFullyLoaded() override
+	{	
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			if (mvBulletChambers[i].mState != eBulletChamberState_Unspent)
+			{
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	//-----------------------------------------------------------
+	
+	void ForceCylinderRotationToFirstBullet()
+	{
+#if BUNKER_VR
+
+        if(cLux_VR_MotionControlsActive())
+        {
+            // VR preserves the actual chamber, including an empty one.
+            // Retain the native automatic selection with motion controls off.
+            BunkerVRCommitPendingCylinderRotation();
+            mlCylinderStepsToWantedChamber=0;
+            mfExtraCylinderAngle=0.f;
+            return;
+        }
+#endif
+		// Find the index of the last chamber with an unspent bullet before the gap
+		uint lLastChamberIndex = 0;
+		bool bFoundUnspentBullet = false;
+
+		for (uint i = 0; i < mvBulletChambers.length(); i++)
+		{
+			cBulletChamber@ pChamber = mvBulletChambers[i];
+
+			if (pChamber.mState != eBulletChamberState_Unspent)
+			{
+				if (bFoundUnspentBullet)
+				{
+					break;
+				}
+			}
+			else
+			{
+				lLastChamberIndex = i;
+				bFoundUnspentBullet = true;
+			}
+		}
+
+		// Rotate the cylinder to the last chamber with an unspent bullet
+		while (GetCurrentChamberId() != lLastChamberIndex)
+		{
+			RotateCylinder(true, true);
+		}
+		
+		mlCylinderStepsToWantedChamber = 0;
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// DEBUG
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	tString GetChamberStateName(eBulletChamberState state)
+	{
+		switch(state)
+		{
+			case eBulletChamberState_Empty: 	return 	"Empty"; break;
+			case eBulletChamberState_Unspent:	return 	"Unspent"; break;
+			case eBulletChamberState_Spent:		return 	"Spent"; break;
+		}
+		return "Invalid";
+	}
+	
+	//------------------------------------------------------------
+	
+	float DrawDebugOutput(cGuiSet@ apSet, iFontData@ apFont,float afY)
+	{
+		cAnimationState@ pAnim = mBaseObj.GetCurrentAnimationState();
+		
+		afY = cLux_DrawDebugText("------------ Gun ------------", afY);
+		afY = cLux_DrawDebugText("Cylinder angle: " + cMath_ToDeg(mfCylinderAngle), afY);
+		afY = cLux_DrawDebugText("Current chamber: " + mlCurrentChamberId, afY);
+
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			afY = cLux_DrawDebugText("chamber " + i + ": " + GetChamberStateName(mvBulletChambers[i].mState), afY);
+		}
+		
+		if (pAnim !is null)
+		{
+			afY = cLux_DrawDebugText("Anim: " + pAnim.GetName(), afY);
+			afY = cLux_DrawDebugText("Anim time: " + pAnim.GetTimePosition(), afY);
+		}
+		
+		return afY;
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnRenderSolid(cRendererCallbackFunctions@ apFunctions)
+	{
+		for (int i = 0; i < mvBulletChambers.size(); ++i)
+		{
+			cBoneState@ pBullet = mBaseObj.GetMeshEntity().GetBoneStateFromName(mvBulletChambers[i].msBoneName);
+			if (pBullet is null) continue;
+			
+			cColor color = cColor_Red;
+			cVector3f vPos = pBullet.GetWorldPosition();
+			
+			if (i == GetCurrentChamberId())
+				color = cColor_White;
+			 if (mvBulletChambers[i].mState == eBulletChamberState_Unspent)
+				color = cColor_Green;
+				
+			apFunctions.GetLowLevelGfx().DrawSphere(vPos, 0.01f, color);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// PROPERTIES
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	int mlCurrentChamberId;
+	int mlCylinderStepsToWantedChamber;
+	int mlCylinderRotationsQueued;
+	
+	float mfExtraCylinderAngle;
+	float mfCylinderAngle;
+	
+	array<cBulletChamber> mvBulletChambers;
+}

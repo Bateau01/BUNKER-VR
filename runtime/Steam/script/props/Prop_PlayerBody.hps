@@ -1,0 +1,1057 @@
+#include "interfaces/Prop_Interface.hps"
+#include "base/Player_Types.hps"
+#include "ModuleInterfaces.hps"
+#include "ModuleInterfaces_Custom.hps"
+
+#include "helpers/helper_player.hps"
+#include "custom/player/PlayerTypes_Custom.hps"
+
+//------------------------------------------------------------
+
+class cPlayerBodySocketAttachment
+{
+	tID m_idEntity = tID_Invalid;
+	tString msSocket = "";
+	bool mbUseParentBoneRotation = false;
+}
+
+//------------------------------------------------------------
+	
+class cFootstep_Foot
+{
+	int mlId = -1;
+	uint mlFootstepSocket = 0;
+	int mlLastFootstepTimeStamp = -100;
+}
+
+//------------------------------------------------------------
+
+class cScrPropPlayerBody : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    // Presentation only: a remembered display transform is never an input,
+    // physics target, fire permit, interaction grant or native inventory item.
+    [nosave] bool mbBunkerVRGunDisplayValid=false;
+    [nosave] uint64 mlBunkerVRGunDisplayEpoch=0;
+    [nosave] tID m_idBunkerVRGunDisplay=tID_Invalid;
+    [nosave] tString msBunkerVRGunDisplayName="";
+    [nosave] cMatrixf m_mtxBunkerVRGunDisplay=cMatrixf_Identity;
+    [nosave] bool mbBunkerVRGunOwnerValid=false;
+    [nosave] uint64 mlBunkerVRGunOwnerEpoch=0;
+    [nosave] uint mlBunkerVRGunOwnerKind=2;
+    [nosave] tID m_idBunkerVRGunOwner=tID_Invalid;
+    [nosave] bool mbBunkerVRGunMuzzleCaptured=false;
+
+    void BunkerVRRetireGunOwner()
+    {
+        if(mbBunkerVRGunOwnerValid)cLux_VR_ClearGunDisplayOwner(mlBunkerVRGunOwnerEpoch,m_idBunkerVRGunOwner);
+        mbBunkerVRGunOwnerValid=false;m_idBunkerVRGunOwner=tID_Invalid;mlBunkerVRGunOwnerKind=2;
+        mbBunkerVRGunMuzzleCaptured=false;
+    }
+
+    void BunkerVRRefreshGunOwner()
+    {
+        uint64 epoch=cLux_VR_GetEpoch();
+        // No ItemHandler/world queries after presentation/world departure.
+        if(!cLux_VR_MotionControlsActive() || !cLux_VR_GunDisplayOwnershipAvailable(epoch))
+        {BunkerVRRetireGunOwner();return;}
+        tString type=Item_GetHeldType(eItemHandlerHand_Right);
+        if((type!="Gun" && type!="Shotgun") || Item_GetHeldState(eItemHandlerHand_Right)!=3)
+        {BunkerVRRetireGunOwner();return;}
+        tString name=Item_GetHeldEntity(eItemHandlerHand_Right);
+        cLuxProp@ held=null;
+        if(name!="")@held=Map_GetProp(name);
+        if(held is null){BunkerVRRetireGunOwner();return;}
+        tID item=held.GetID();uint kind=type=="Gun"?0:1;
+        if(mbBunkerVRGunOwnerValid && (mlBunkerVRGunOwnerEpoch!=epoch ||
+            m_idBunkerVRGunOwner!=item || mlBunkerVRGunOwnerKind!=kind))BunkerVRRetireGunOwner();
+        bool physicalRevolver=held.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent";
+        bool physicalShotgun=held.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent";
+        if(physicalRevolver || physicalShotgun)
+        {
+            uint side=physicalRevolver?cLux_VR_RevolverCarrierHand(epoch,item):cLux_VR_ShotgunCarrierHand(epoch,item);
+            if(side<2)
+            {
+                uint64 grip=cLux_VR_HeldGripTicket(epoch,side);
+                if(grip!=0)cLux_VR_ProgressWeaponGrip(epoch,side,grip,item,kind);
+                // This call cannot acquire a second item or hand. Native
+                // progression admits only an already authorized same-frame
+                // support grip beside a ready primary grip.
+                // The shotgun's second hand normally holds the pump (its own
+                // body and fore-end route). Only a second grip on the SAME body
+                // as the carrier hand (the loose-carry hand-over) is progressed
+                // for it (2026-11-10: the shotgun hand-over never ran).
+                uint64 support=cLux_VR_HeldGripTicket(epoch,1-side);
+                if(support!=0 && (physicalRevolver || support==grip))
+                    cLux_VR_ProgressWeaponGrip(epoch,1-side,support,item,kind);
+            }
+            @held=null;
+            if(epoch!=cLux_VR_GetEpoch()){BunkerVRRetireGunOwner();return;}
+            @held=Map_GetProp(name);
+            if(held is null || held.GetID()!=item){BunkerVRRetireGunOwner();return;}
+        }
+        bool published=false;
+        if(physicalRevolver)published=cLux_VR_PublishPhysicalRevolverOwner(epoch,item);
+        if(physicalShotgun)published=cLux_VR_PublishPhysicalShotgunOwner(epoch,item);
+        if(!physicalRevolver && !physicalShotgun)published=cLux_VR_PublishGunDisplayOwner(epoch,kind,item);
+        if(!published){BunkerVRRetireGunOwner();return;}
+        if(physicalRevolver || physicalShotgun)
+        {
+            // These dynamic guns never enter Henri's animated attachment list.
+            cMatrixf frame=cMatrixf_Identity;
+            bool observed=physicalRevolver?cLux_VR_ReadRevolverCarrierPose(epoch,item,frame):
+                                           cLux_VR_ReadShotgunCarrierPose(epoch,item,frame);
+            if(observed){
+                cLux_VR_AcknowledgeGunBodyPose(epoch,kind,item,frame);
+            }
+        }
+        // Observe the native fixed muzzle frame before VR starts moving a new
+        // held owner. The bridge preserves the first value for this full ID.
+        if(!mbBunkerVRGunMuzzleCaptured && cLux_VR_GunIndexRequired(epoch,kind))
+        {
+            bool previousReturn=cScript_GetGlobalReturnBool();
+            cScript_SetGlobalReturnBool(false);
+            cScript_RunGlobalFunc(held.GetName(),"","_Global_BunkerVRPublishMuzzleReference");
+            mbBunkerVRGunMuzzleCaptured=cScript_GetGlobalReturnBool();
+            cScript_SetGlobalReturnBool(previousReturn);
+        }
+        mbBunkerVRGunOwnerValid=true;mlBunkerVRGunOwnerEpoch=epoch;
+        mlBunkerVRGunOwnerKind=kind;m_idBunkerVRGunOwner=item;
+    }
+
+    void BunkerVRRetireGunDisplay()
+    {
+        mbBunkerVRGunDisplayValid=false;
+        m_idBunkerVRGunDisplay=tID_Invalid;msBunkerVRGunDisplayName="";
+    }
+
+    void BunkerVRValidateGunDisplay()
+    {
+        BunkerVRRefreshGunOwner();
+        if(!mbBunkerVRGunDisplayValid) return;
+        // Lifecycle/mode precedes queries of the current ItemHandler module.
+        if(!cLux_VR_MotionControlsActive() || mlBunkerVRGunDisplayEpoch!=cLux_VR_GetEpoch())
+        {
+            BunkerVRRetireGunDisplay();return;
+        }
+        tString held=Item_GetHeldType(eItemHandlerHand_Right);
+        if((held!="Gun" && held!="Shotgun") || Item_GetHeldState(eItemHandlerHand_Right)!=3 ||
+            Item_GetHeldEntity(eItemHandlerHand_Right)!=msBunkerVRGunDisplayName)
+            BunkerVRRetireGunDisplay();
+    }
+
+    void BunkerVRApplyGunDisplay(iLuxEntity@ prop,const tString &in type)
+    {
+        BunkerVRValidateGunDisplay();
+        uint64 displayEpoch=cLux_VR_GetEpoch();
+        cMatrixf pose=cMatrixf_Identity;
+        bool physicalRevolver=prop.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent";
+        bool physicalShotgun=prop.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent";
+        if(physicalRevolver || physicalShotgun)
+        {
+            // Physics is the sole body-pose writer for this carrier. No raw
+            // tracking, last-display transform or native attachment fallback
+            // may teleport it through a wall on tracking loss or pause.
+            bool observed=physicalRevolver?cLux_VR_ReadRevolverCarrierPose(displayEpoch,prop.GetID(),pose):
+                cLux_VR_ReadShotgunCarrierPose(displayEpoch,prop.GetID(),pose);
+            if(observed)cLux_VR_AcknowledgeGunBodyPose(displayEpoch,physicalRevolver?0:1,prop.GetID(),pose);
+            return;
+        }
+        uint64 displayTicket=cLux_VR_WeaponPose(displayEpoch,type=="Gun"?0:1,pose);
+        // Display may initialize before action input is armed. Only the native
+        // body setter and its readback establish gameplay-pose acceptance.
+        bool displayAccepted=displayTicket!=0;
+        if(!displayAccepted)displayAccepted=cLux_VR_WeaponDisplayPose(displayEpoch,type=="Gun"?0:1,pose);
+        if(displayAccepted)
+        {
+            prop.SetMatrix(pose);
+            cLux_VR_AcknowledgeGunBodyPose(displayEpoch,type=="Gun"?0:1,prop.GetID(),prop.GetMatrix());
+            if(Item_GetHeldState(eItemHandlerHand_Right)==3)
+            {
+                mbBunkerVRGunDisplayValid=true;mlBunkerVRGunDisplayEpoch=displayEpoch;
+                m_idBunkerVRGunDisplay=prop.GetID();msBunkerVRGunDisplayName=prop.GetName();
+                m_mtxBunkerVRGunDisplay=pose;
+            }
+        }
+        else if(mbBunkerVRGunDisplayValid && mlBunkerVRGunDisplayEpoch==displayEpoch &&
+            m_idBunkerVRGunDisplay==prop.GetID() && msBunkerVRGunDisplayName==prop.GetName())
+        {
+            cMatrixf retained=cMatrixf_Identity;
+            // Follow the accepted physical display through tracking recovery
+            // while action input still waits for neutral. Same cached owner.
+            if(cLux_VR_WeaponDisplayPose(displayEpoch,type=="Gun"?0:1,retained))
+                m_mtxBunkerVRGunDisplay=retained;
+            prop.SetMatrix(m_mtxBunkerVRGunDisplay);
+        }
+    }
+    void _Global_BunkerVRThrowableAttachmentProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if (!cLux_VR_RoundSaveProbe() || !cLux_VR_InteractionEnabled() ||
+            cLux_GetPlayer().GetCurrentStateId() != ePlayerState_Normal ||
+            msOnAfterAnimUpdateCallbackState != "") return;
+        OnAfterAnimationUpdate(mBaseObj.GetMeshEntity(),0.f);
+        cScript_SetGlobalReturnBool(true);
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	
+	void Init()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+/*		@mpEdgeGlow = cLux_CreateEntityComponent_EdgeGlow(mBaseObj);
+		mpEdgeGlow.SetColor(cColor(0.5,0.5,1));
+		mpEdgeGlow.SetLightLimit(0.1f);
+		mpEdgeGlow.SetAlpha(0.1f);
+		mpEdgeGlow.SetEdgeThickness(0.25f);*/
+		mvAnimations.resize(ePlayerBodyAnimation_LastEnum);
+		
+		mvAnimations[ePlayerBodyAnimation_Idle] = apVars.GetVarString("PlayerBodyAnim_Idle", "");
+		LoadDirectionalAnims(apVars.GetVarString("PlayerBodyAnim_Walk_Base", ""), ePlayerBodyAnimation_WalkFwd);
+		LoadDirectionalAnims(apVars.GetVarString("PlayerBodyAnim_CrouchWalk_Base", ""), ePlayerBodyAnimation_CrouchWalkFwd);
+		LoadDirectionalAnims(apVars.GetVarString("PlayerBodyAnim_Run_Base", ""), ePlayerBodyAnimation_RunFwd);
+		mvAnimations[ePlayerBodyAnimation_TurnRight] = apVars.GetVarString("PlayerBodyAnim_TurnRight", "");
+		mvAnimations[ePlayerBodyAnimation_TurnLeft] = apVars.GetVarString("PlayerBodyAnim_TurnLeft", "");
+		mvAnimations[ePlayerBodyAnimation_CrouchIdle] = apVars.GetVarString("PlayerBodyAnim_CrouchIdle", "");
+		mvAnimations[ePlayerBodyAnimation_CrouchTurnRight] = apVars.GetVarString("PlayerBodyAnim_CrouchTurnRight", "");
+		mvAnimations[ePlayerBodyAnimation_CrouchTurnLeft] = apVars.GetVarString("PlayerBodyAnim_CrouchTurnLeft", "");
+		mvAnimations[ePlayerBodyAnimation_Crouch] = apVars.GetVarString("PlayerBodyAnim_StandToCrouch", "");
+		mvAnimations[ePlayerBodyAnimation_Stand] = apVars.GetVarString("PlayerBodyAnim_CrouchToStand", "");
+		mvAnimations[ePlayerBodyAnimation_CrawlIdle] = apVars.GetVarString("PlayerBodyAnim_CrawlIdle", "");
+		mvAnimations[ePlayerBodyAnimation_CrawlMove] = apVars.GetVarString("PlayerBodyAnim_CrawlMove", "");
+		mvAnimations[ePlayerBodyAnimation_CrawlToCrouch] = apVars.GetVarString("PlayerBodyAnim_CrawlToCrouch", "");
+		mvAnimations[ePlayerBodyAnimation_CrouchToCrawl] = apVars.GetVarString("PlayerBodyAnim_CrouchToCrawl", "");
+		mvAnimations[ePlayerBodyAnimation_JumpLaunch] = apVars.GetVarString("PlayerBodyAnim_JumpLaunch", "");
+		mvAnimations[ePlayerBodyAnimation_JumpFall] = apVars.GetVarString("PlayerBodyAnim_JumpFall", "");
+		mvAnimations[ePlayerBodyAnimation_JumpLand] = apVars.GetVarString("PlayerBodyAnim_JumpLand", "");
+		
+		cString_GetStringVec(apVars.GetVarString("PlayerBody_YawBones", ""), mvYawBones, " ");
+		cString_GetStringVec(apVars.GetVarString("PlayerBody_PitchBones", ""), mvPitchBones, " ");
+		cString_GetStringVec(apVars.GetVarString("PlayerBody_ShakeBones", ""), mvShakeBones, " ");
+		
+		array<tString> vYawBoneWeights;
+		cString_GetStringVec(apVars.GetVarString("PlayerBody_YawBoneWeights", ""), vYawBoneWeights, " ");
+		for (int i = 0; i < vYawBoneWeights.length(); i++)
+		{
+			mvYawBoneWeights.push_back(cString_ToFloat(vYawBoneWeights[i], 0));
+		}
+		
+		GetBoneAxes(apVars.GetVarString("PlayerBody_YawBoneAxes", "0 1 0"), mvYawBones.length(), mvYawBoneAxes);
+		
+		array<tString> vPitchBoneWeights;
+		cString_GetStringVec(apVars.GetVarString("PlayerBody_PitchBoneWeights", ""), vPitchBoneWeights, " ");
+		for (int i = 0; i < vPitchBoneWeights.length(); i++)
+		{
+			mvPitchBoneWeights.push_back(cString_ToFloat(vPitchBoneWeights[i], 0));
+		}
+		
+		GetBoneAxes(apVars.GetVarString("PlayerBody_PitchBoneAxes", "-1 0 0"), mvPitchBones.length(), mvPitchBoneAxes);
+		
+		array<tString> vShakeBoneWeights;
+		cString_GetStringVec(apVars.GetVarString("PlayerBody_ShakeBoneWeights", ""), vShakeBoneWeights, " ");
+		for (int i = 0; i < vShakeBoneWeights.length(); i++)
+		{
+			mvShakeBoneWeights.push_back(cString_ToFloat(vShakeBoneWeights[i], 0));
+		}
+		
+		GetBoneAxes(apVars.GetVarString("PlayerBody_ShakeBoneAxes", "-1 0 0"), mvShakeBones.length(), mvShakeBoneAxes);
+		
+		msLeftArmPitchBone = apVars.GetVarString("PlayerBody_LeftArmControlBone", "j_L_Clavicle");
+		mvLeftArmPitchAxis = apVars.GetVarVector3f("PlayerBody_LeftArmPitchAxis", cVector3f_Left);
+		mvLeftArmYawAxis = apVars.GetVarVector3f("PlayerBody_LeftArmYawAxis", cVector3f_Up);
+		msRightArmPitchBone = apVars.GetVarString("PlayerBody_RightArmControlBone", "j_R_Clavicle");
+		mvRightArmPitchAxis = apVars.GetVarVector3f("PlayerBody_RightArmPitchAxis", cVector3f_Right);
+		mvRightArmYawAxis = apVars.GetVarVector3f("PlayerBody_RightArmYawAxis", cVector3f_Up);
+		
+		mfYawSoftLimit = apVars.GetVarFloat("PlayerBody_YawSoftLimit", 70.0f);
+		mfYawHardLimit = apVars.GetVarFloat("PlayerBody_YawHardLimit", 95.0f);
+		mfCrouchYawSoftLimit = apVars.GetVarFloat("PlayerBody_YawSoftLimit_Crouch", 25.0f);
+		mfCrouchYawHardLimit = apVars.GetVarFloat("PlayerBody_YawHardLimit_Crouch", 45.0f);
+		mbAlignYawInstantly = apVars.GetVarBool("PlayerBody_AlignYawInstantly", false);
+		
+		mfMinRunSpeed = apVars.GetVarFloat("PlayerBody_MinRunSpeed", 3.0f);
+
+		SetupComponents(apWorld, apVars, apInstanceVars);
+		
+		mBaseObj.GetMeshEntity().SetUpdateBonesWhenCulled(true);
+	}
+	
+	void LoadDirectionalAnims(const tString &in asBase, ePlayerBodyAnimation aStart)
+	{
+		ePlayerBodyAnimation iterator = aStart;
+		mvAnimations[iterator++] = asBase+"_fwd";
+		mvAnimations[iterator++] = asBase+"_fwd_right";
+		mvAnimations[iterator++] = asBase+"_right";
+		mvAnimations[iterator++] = asBase+"_back_right";
+		mvAnimations[iterator++] = asBase+"_back";
+		mvAnimations[iterator++] = asBase+"_back_left";
+		mvAnimations[iterator++] = asBase+"_left";
+		mvAnimations[iterator++] = asBase+"_fwd_left";
+	}
+
+	void SetupComponents(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		///////////////
+		// Foot placement
+		@mpFootPlacement = cLux_CreateEntityComponent_FootPlacement(mBaseObj);
+		mpFootPlacement.LoadFromVariables(apVars);
+
+		// Activate IK here
+		mpFootPlacement.SetActive(true);
+		
+		///////////////
+		// Hand placement
+		@mpHandPlacement = cLux_CreateEntityComponent_HandPlacement(mBaseObj);
+		mpHandPlacement.LoadFromVariables(apVars);
+		mpHandPlacement.SetActive(false);
+	}
+	
+	void GetBoneAxes(const tString &in asVarString, int alBoneCount, array<cVector3f> &out avArray)
+	{
+		array<float> vBoneAxes;
+		cString_GetFloatVec(asVarString, vBoneAxes, " ");
+		cVector3f vAxis;
+		for (int i = 2; i < vBoneAxes.length(); i+=3)
+		{
+			vAxis.x = vBoneAxes[i-2];
+			vAxis.y = vBoneAxes[i-1];
+			vAxis.z = vBoneAxes[i];
+			avArray.push_back(vAxis);
+		}
+		
+		// Fill out array with the last entry, allowing one to just enter a single value if multiple bones share the same axis
+		while (avArray.length() < alBoneCount)
+			avArray.push_back(vAxis);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnUpdate(float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRValidateGunDisplay();
+#endif
+		//mClimbHelper.Update(afTimeStep, mBaseObj.GetMainBody());
+	}
+	
+	//------------------------------------------------------------
+	
+	/*void OnPostUpdate(float afTimeStep)
+	{
+		//mClimbHelper.PostUpdate(afTimeStep);
+	}*/
+	
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	bool OnUpdateAutoSleep()
+	{
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	cFootstep_Foot@ GetFoot(tString asSocket)
+	{
+		uint sid = cString_GetHash(asSocket);
+		
+		//////////////// 
+		// Find foot
+		for(int i = 0; i < mvFootstepFeet.size(); ++i)
+		{
+			if(sid == mvFootstepFeet[i].mlFootstepSocket)
+				return mvFootstepFeet[i];
+		}
+	
+		////////////////
+		// Create foot
+		cFootstep_Foot foot;
+		foot.mlId = asSocket[0] == 'L' ? -1 : 1;
+		foot.mlFootstepSocket = sid;
+		foot.mlLastFootstepTimeStamp = -100;
+		mvFootstepFeet.push_back(foot);
+		
+		return mvFootstepFeet[mvFootstepFeet.size() - 1];
+	}
+	
+	//------------------------------------------------------------	
+	
+	void OnRecieveMessage(int alMessageId, cLuxEntityMessageData @apData)
+	{
+		iScrPlayerBodyHandler_Interface @pBody = cast<iScrPlayerBodyHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_PlayerBodyHandler));
+		if (pBody !is null)
+		{
+			pBody.OnReceivePlayerBodyMessage(alMessageId, apData);
+		}
+		
+		if (alMessageId==eLuxEntityMessage_AnimationFootStep)
+		{
+			tString sSocket = apData.msX;
+			cFootstep_Foot@ pFoot = GetFoot(sSocket);
+			cNode3D@ pSocket = mBaseObj.GetMeshEntity().GetSocket(sSocket);
+			
+			// Prevent blended animations from triggering the same sound twice
+			int lNewTimeStamp = mBaseObj.GetMap().GetTimeStamp();
+			int lDiff = lNewTimeStamp - pFoot.mlLastFootstepTimeStamp;
+			
+			if (lDiff < 10)
+				return;
+				
+			pFoot.mlLastFootstepTimeStamp = lNewTimeStamp;
+			
+			// Let MoveState_Normal deal with which sound and decals
+			cScript_SetGlobalArgInt(0, eFootSound_Step);
+			cScript_SetGlobalArgFloat(1, 0);
+			cScript_RunGlobalFunc("MoveState_Normal","","_Global_FootSound");
+			
+			cScript_SetGlobalArgInt(0, pFoot.mlId);
+			cScript_SetGlobalArgMatrix(1, pSocket.GetWorldMatrix());
+			cScript_RunGlobalFunc("MoveState_Normal","","_Global_FootDecal");
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+#if BUNKER_VR
+    void BunkerVRCameraBob(cMeshEntity@ mesh)
+    {
+        if(cLux_VR_CameraBobMask()==0)return;
+        cLuxPlayer@ player=cLux_GetPlayer();
+        iScrPlayerBodyHandler_Interface@ handler=cast<iScrPlayerBodyHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_PlayerBodyHandler));
+        iLuxEntity@ entity=handler is null ? null : cLux_ID_Entity(handler.GetEntityID());
+        bool eligible=player !is null && handler !is null && handler.IsActive() &&
+            !handler.GetAnimationControlledCamera() && entity !is null && entity.GetMeshEntity() is mesh;
+        if(eligible)
+        {
+            int state=player.GetCurrentStateId();
+            eligible=!player.IsDead() && (cLux_VR_HeldLocomotionState(state,state==ePlayerState_Normal));
+        }
+        if(!cLux_VR_CameraBobBegin(cLux_VR_GetEpoch(),eligible))return;
+        cNode3D@ socket=mesh.GetSocket("CameraSocket");
+        cAnimationState@ standing=mesh.GetAnimationStateFromName("idle_stand");
+        cAnimationState@ crouched=mesh.GetAnimationStateFromName("crouch_idle");
+        if(socket is null || standing is null || crouched is null)return;
+        // Exact native Body-layer identifiers. Unknown authored sequences retain
+        // their original camera; arm-only layers never become posture owners.
+        tString[] upright={"idle_stand","walk_fwd","walk_back","walk_right","walk_left",
+            "walk_fwd_right","walk_back_right","walk_fwd_left","walk_back_left",
+            "run_fwd","run_right","run_left","run_fwd_right","run_fwd_left",
+            "stand_turn_left","stand_turn_right","jump_launch","jump_fall","jump_land"};
+        tString[] low={"crouch_idle","crouch_fwd","crouch_back","crouch_right","crouch_left",
+            "crouch_fwd_right","crouch_back_right","crouch_fwd_left","crouch_back_left",
+            "crouch_turn_left","crouch_turn_right"};
+        tString[] retained={"idle_stand_tr_crouch","crouch_tr_idle_stand",
+            "crawl_idle","crawl_move","crouch_to_crawl","crawl_to_crouch",
+            "player_shot_centre","player_hurt_left","player_hurt_right"};
+        int count=mesh.GetAnimationStateNum();
+        if(count<0 || count>2048)return;
+        for(int i=0;i<count;++i)
+        {
+            cAnimationState@ anim=mesh.GetAnimationState(i);
+            if(anim is null || !anim.IsActive() || anim.GetWeight()<=0.f)continue;
+            tString name=anim.GetName();
+            if(cString_GetFirstStringPos(name,"_larm")!=-1 || cString_GetFirstStringPos(name,"_rarm")!=-1)continue;
+            // These stock revolver shot clips also use the RightArm layer,
+            // but their identifiers predate the _rarm naming convention.
+            // Keep the locomotion correction live while the arm fires.
+            if(name=="player_gun_shot_empty" || name=="player_gun_shot_1" ||
+               name=="player_gun_shot_2" || name=="player_gun_shot_3")continue;
+            cAnimationState@ reference=null;
+            uint posture=2;
+            // R88p (story audit: no_mans_land carries Lambert with PlayerBody_SetAnimationSet("carry_lambert"),
+            // whose locomotion clips are the stock names + "_carry_lambert"; unlisted, they ended the correction
+            // and the native walk bob reached the eyes). A set suffix maps to the stock clip; its own idle is the
+            // standing reference when the set has one.
+            tString setSuffix="_carry_lambert";
+            cAnimationState@ standRef=standing;
+            int suffixAt=cString_GetFirstStringPos(name,setSuffix);
+            if(suffixAt>0 && uint(suffixAt)+setSuffix.length()==name.length())
+            {
+                name=cString_Sub(name,0,suffixAt);
+                cAnimationState@ setIdle=mesh.GetAnimationStateFromName("idle_stand"+setSuffix);
+                if(setIdle !is null)@standRef=setIdle;
+            }
+            for(uint j=0;j<upright.size();++j)if(name==upright[j])@reference=standRef;
+            for(uint j=0;j<low.size();++j)if(name==low[j])@reference=crouched;
+            for(uint j=0;j<retained.size();++j)if(name==retained[j])@reference=anim;
+            if(reference is standRef)posture=0;else if(reference is crouched)posture=1;
+            // R18f (1180 report #4 "hand bobbing while holding an item"; bob
+            // history r18g13: the held lighter's tool_lighter_idle aborted the
+            // correction every frame, so the full native walk bob reached the
+            // VR eye whenever an item was held). Henri's held-item and tool
+            // clips (tool_*, 250 of player_bunker.ent's 573) are their own native
+            // blend group; they are retained (their camera contribution kept),
+            // only the locomotion bob is removed (grouped neutral, native order).
+            if(reference is null && cString_GetFirstStringPos(name,"tool_")==0)@reference=anim;
+            // Any other unlisted layer with no enabled camera-rig track cannot
+            // move the camera; it is ignored like the arm layers.
+            if(reference is null && !cLux_VR_CameraBobLayerAffectsRig(anim))continue;
+            if(reference is null || !cLux_VR_CameraBobLayer(anim,reference,posture))return;
+        }
+        tString[] chain={"j_Root","j_Spine_1","j_Spine_2","j_Spine_3","j_Spine_4","j_Neck","j_Head"};
+        for(uint i=0;i<chain.size();++i)
+        {
+            cBoneState@ bone=mesh.GetBoneStateFromName(chain[i]);
+            if(bone is null || !cLux_VR_CameraBobBone(i,bone.GetPreAnimTransform(),bone.GetPostAnimTransform(),bone.GetLocalMatrix()))return;
+        }
+        cLux_VR_CameraBobFinish(mesh.GetWorldMatrix(),socket.GetLocalMatrix(),socket.GetWorldMatrix());
+    }
+
+    // Drawing policy only: keep the animated body, sockets, shadows and physics.
+    // The native shadow-only head must never be made visible by our restoration.
+    void BunkerVRBodyVisibility(cMeshEntity@ mesh)
+    {
+        if(mesh is null)return;
+        iScrPlayerBodyHandler_Interface@ handler=cast<iScrPlayerBodyHandler_Interface>(
+            cLux_GetUserModuleFromID(eModuleType_PlayerBodyHandler));
+        cLuxProp@ owner=handler is null?null:Map_GetProp(handler.GetEntityName());
+        if(owner is null || owner.GetMeshEntity() !is mesh)return;
+        int state=cLux_GetPlayer().GetCurrentStateId();
+        bool climbing=state==ePlayerState_Ladder || state==ePlayerState_ClimbLedge;
+        bool manual=cLux_VR_MotionControlsActive() && !climbing && !handler.GetAnimationControlledCamera();
+        int head=mesh.GetSubMeshEntityIndex(owner.GetName()+"_player_body_soldier_shadowcaster");
+        for(int i=0;i<mesh.GetSubMeshEntityNum();++i)
+            if(i!=head)mesh.GetSubMeshEntity(i).SetRenderFlagBit(eRenderableFlag_VisibleInNonReflection,!manual);
+    }
+
+#endif
+	void OnAfterAnimationUpdate(cMeshEntity@ apFunctions, float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRCameraBob(apFunctions);
+        BunkerVRBodyVisibility(apFunctions);
+#endif
+		///////////////////
+		// Player state callback
+		if (msOnAfterAnimUpdateCallbackState != "")
+		{
+			cScript_SetGlobalArgFloat(0, afTimeStep);
+			cScript_RunGlobalFunc(msOnAfterAnimUpdateCallbackState, "", "_Global_OnAfterAnimationUpdate");
+			
+			if (cScript_GetGlobalReturnBool() == false)
+			{
+				msOnAfterAnimUpdateCallbackState = "";
+			}
+		}
+		
+		///////////////////
+		// Socket attachments
+		for (uint i = 0; i < mvSocketAttachments.length(); i++)
+		{
+			tID idProp = mvSocketAttachments[i].m_idEntity;
+			iLuxEntity@ pAttachProp = cLux_ID_Entity(idProp);
+			
+			if (idProp == tID_Invalid)
+				continue;			
+			if (pAttachProp is null)
+				continue;
+			
+#if BUNKER_VR
+            if(pAttachProp.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent")
+            {
+                BunkerVRApplyGunDisplay(pAttachProp,"Gun");
+                continue;
+            }
+            if(pAttachProp.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent")
+            {
+                BunkerVRApplyGunDisplay(pAttachProp,"Shotgun");
+                continue;
+            }
+#endif
+			pAttachProp.UpdateEntityAttachment();
+		
+			if (mvSocketAttachments[i].mbUseParentBoneRotation)
+			{
+				cNode3D@ pSocket = mBaseObj.GetMeshEntity().GetSocket(mvSocketAttachments[i].msSocket);
+				cNode3D@ pParent = pSocket.GetParent();
+						
+				cMatrixf mtxParentRot = pParent.GetWorldMatrix().GetRotation();
+				// Parent bone has a default scale of 0.01f, need to normalize it
+				mtxParentRot = cMath_MatrixMul(cMath_MatrixScale(100.f), mtxParentRot);
+						
+				cMatrixf mtxNew = pAttachProp.GetMatrix();
+				mtxNew.SetRotation(mtxParentRot);
+						
+				pAttachProp.SetMatrix(mtxNew);
+			}
+#if BUNKER_VR
+
+            // R15 (1173 headset report, x-ray hand photos): native held items
+            // and Henri's arms use the arms render layer (glArmsRenderLayer 1,
+            // ItemHandler equip/RTU/carry, Player_Custom heal/mask,
+            // PlayerBodyHandler.SetRenderLayers), drawn over the world layer so
+            // flat-screen weapons never clip into walls. The VR hands are world
+            // (layer 0) entities, so every held item drew over the hand holding
+            // it. In VR every attachment shares the world layer and its depth.
+            {
+                cMeshEntity@ bvrLayerMesh=cLux_VR_MotionControlsActive()?pAttachProp.GetMeshEntity():null;
+                if(bvrLayerMesh !is null)
+                {
+                    if(bvrLayerMesh.GetRenderLayer()!=0)bvrLayerMesh.SetRenderLayer(0);
+                    for(int s=0;s<bvrLayerMesh.GetSubMeshEntityNum();++s)
+                        if(bvrLayerMesh.GetSubMeshEntity(s).GetRenderLayer()!=0)bvrLayerMesh.GetSubMeshEntity(s).SetRenderLayer(0);
+                }
+            }
+            // Only the currently held right-hand gun can use this pose.
+            // Scene/cutscene attachments retain their native animation owner.
+            if (cLux_VR_MotionControlsActive() &&
+                Item_GetHeldEntity(eItemHandlerHand_Right) == pAttachProp.GetName())
+            {
+                tString type = Item_GetHeldType(eItemHandlerHand_Right);
+                // R13 #2 (x-ray hand): the held display never occludes the hand
+                // that holds it (A/B fixture: global BVR_KeepHeldOccluder).
+                if (pAttachProp.GetMeshEntity() !is null)
+                    pAttachProp.GetMeshEntity().SetIsOccluder(cScript_GetGlobalVarBool("BVR_KeepHeldOccluder"));
+                if(type!="Bandage")cLux_VR_ClearHealthContact();
+                if (type == "Gun" || type == "Shotgun")
+                {
+                    BunkerVRApplyGunDisplay(pAttachProp,type);
+                }
+                if (type == "Grenade" || type == "Flare" || type == "GasGrenade")
+                {
+                    cMatrixf pose = cMatrixf_Identity;
+                    if (cLux_VR_ThrowablePose(cLux_VR_GetEpoch(), type == "Grenade" ? 0 : (type == "Flare" ? 1 : 2), pose) != 0)
+                    {
+                        pAttachProp.SetMatrix(pose);
+                        if (pAttachProp.GetMeshEntity() !is null) cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), cLux_VR_ItemSide(cLux_VR_GetEpoch()), pAttachProp.GetMeshEntity().GetID());
+                    }
+                }
+                if (type == "Fuel" || type == "FuelBottle")
+                {
+                    cMatrixf pose = cMatrixf_Identity;
+                    if (cLux_VR_FuelPose(cLux_VR_GetEpoch(), type == "Fuel" ? 0 : 1, pose) != 0)
+                    {
+                        pAttachProp.SetMatrix(pose);
+                        if (pAttachProp.GetMeshEntity() !is null) cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), cLux_VR_ItemSide(cLux_VR_GetEpoch()), pAttachProp.GetMeshEntity().GetID());
+                    }
+                }
+                // Batch F: the fire family in Henri's authored holds
+                // (fire_items.hps publishes the lighter/torch hand and lit state).
+                uint fireTool = type == "EmptyBottle" ? 35 : (type == "EmptyMolotovCocktail" ? 36 :
+                    (type == "MolotovCocktail" ? 37 : (type == "Lighter" ? 38 : (type == "Torch" ? 40 : (type == "Meat" ? 49 : (type == "RabbitDoll" ? 51 : 0))))));
+                if (fireTool != 0)
+                {
+                    int sideVar = cScript_GetGlobalVarInt("BVR_FireSide");
+                    // R38 A1: bottles, petrol bombs and the meat in the hand that holds them (VR_ItemSide).
+                    uint fireSide = (type == "Lighter" || type == "Torch") ? (sideVar == 1 ? 0 : 1) : cLux_VR_ItemSide(cLux_VR_GetEpoch());
+                    if (type == "Lighter" && cScript_GetGlobalVarBool("BVR_LighterLit")) fireTool = 39;
+                    cMatrixf pose = cMatrixf_Identity;
+                    if (cLux_VR_FireItemPose(cLux_VR_GetEpoch(), fireSide, fireTool, pose) != 0)
+                    {
+                        pAttachProp.SetMatrix(pose);
+                        if (pAttachProp.GetMeshEntity() !is null) cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), fireSide, pAttachProp.GetMeshEntity().GetID());
+                    }
+                }
+                if (type == "PocketWatch")
+                {
+                    // Batch D: the native watch entity (dial, ticking, wind
+                    // and click animations) in Henri's hold of the VR hand.
+                    cMatrixf pose = cMatrixf_Identity;
+                    if (cLux_VR_PocketWatchPose(cLux_VR_GetEpoch(), pose) != 0)
+                    {
+                        pAttachProp.SetMatrix(pose);
+                        if (pAttachProp.GetMeshEntity() !is null) cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), cLux_VR_ItemSide(cLux_VR_GetEpoch()), pAttachProp.GetMeshEntity().GetID());
+                    }
+                }
+                if (type == "Bandage" || type == "Medkit")
+                {
+                    cMatrixf pose = cMatrixf_Identity;
+                    if (cLux_VR_HealthPose(cLux_VR_GetEpoch(), type == "Bandage" ? 0 : 1, pose) != 0)
+                    {
+                        pAttachProp.SetMatrix(pose);
+                        if (pAttachProp.GetMeshEntity() !is null) cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), cLux_VR_ItemSide(cLux_VR_GetEpoch()), pAttachProp.GetMeshEntity().GetID());
+                        if(type=="Bandage")
+                        {
+                            tID owner=pAttachProp.GetID();
+                            cLux_VR_HealthTinContactLid(cLux_VR_GetEpoch(),owner,pose,
+                                cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Normal &&
+                                Item_GetHeldState(eItemHandlerHand_Right)==3 && !pAttachProp.GetVarBool("BunkerVR_RollOut"),
+                                !pAttachProp.GetVarBool("BunkerVR_LidOff"));
+                        }
+                    }
+                    else cLux_VR_ClearHealthContact();
+                }
+            }
+            // Batch F: the VR-owned temporary lighter (native TempRTUItem, the
+            // ItemHandler's fixed name) in the hand fire_items.hps assigned.
+            if (cLux_VR_MotionControlsActive() && pAttachProp.GetName() == "TempRTUItem" &&
+                cScript_GetGlobalVarInt("BVR_TempLighterSide") != 0)
+            {
+                cMatrixf pose = cMatrixf_Identity;
+                uint tempTool = uint(cScript_GetGlobalVarInt("BVR_TempLighterTool"));
+                if (tempTool != 0 && cLux_VR_FireItemPose(cLux_VR_GetEpoch(),
+                    uint(cScript_GetGlobalVarInt("BVR_TempLighterSide") - 1), tempTool, pose) != 0)
+                {
+                    pAttachProp.SetMatrix(pose);
+                    if (pAttachProp.GetMeshEntity() !is null)
+                        cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), uint(cScript_GetGlobalVarInt("BVR_TempLighterSide") - 1), pAttachProp.GetMeshEntity().GetID());
+                }
+            }
+            if (cLux_VR_MotionControlsActive() && Item_GetHeldType(eItemHandlerHand_Left) == "DynamoLantern" &&
+                Item_GetHeldEntity(eItemHandlerHand_Left) == pAttachProp.GetName())
+            {
+                cMatrixf pose = cMatrixf_Identity;
+                if (cLux_VR_LanternPose(cLux_VR_GetEpoch(), pose) != 0)
+                {
+                    pAttachProp.SetMatrix(pose);
+                    uint lanternSide = cLux_VR_LanternSide(cLux_VR_GetEpoch());
+                    if (lanternSide < 2 && pAttachProp.GetMeshEntity() !is null)
+                        cLux_VR_LatchDisplay(cLux_VR_GetEpoch(), lanternSide, pAttachProp.GetMeshEntity().GetID());
+                }
+            }
+
+#endif
+		}
+	}
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+		SetAttachmentPropsActive(abX);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetAttachmentPropsActive()
+	{
+		SetAttachmentPropsActive(cScript_GetGlobalArgBool(0));
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetAttachmentPropsActive(bool abX)
+	{
+		for (int i = mvSocketAttachments.length()-1; i >= 0; i--)
+		{
+			tID idProp = mvSocketAttachments[i].m_idEntity;
+			if(idProp!=tID_Invalid)
+			{
+				iLuxEntity@ pAttachProp = cLux_ID_Entity(idProp);
+				if (pAttachProp !is null)
+				{
+					pAttachProp.SetActive(abX);
+					
+					// Last minute fix to make sure ring is only visible when it should be
+					if (abX && pAttachProp.GetName() == "SalimsRing_Accessory")
+						pAttachProp.GetMeshEntity().SetVisible(cScript_GetGlobalVarBool("SalimsRingVisible"));
+				}
+			}
+			//mvSocketAttachments.removeAt(i);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(iPhysicsBody@ apBodyHit, const cVector3f&in avOrigin, const cVector3f&in avHitPos, cLuxDamageProperties@ apDamageProps)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+	}
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody @apBody, iPhysicsBody @apCollideBody, cPhysicsContactData&in apContactData)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{
+		return false;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{
+		return false;
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		return eCrossHairState_Default;
+	}
+		
+	//------------------------------------------------------------
+	
+	
+	/////////////////////////////////////////
+	// GLOBAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetupPlayerBody()
+	{
+		iScrPlayerBodyHandler_Interface @pBody = cast<iScrPlayerBodyHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_PlayerBodyHandler));
+		for (int i = 0; i < mvAnimations.length(); i++)
+		{
+			ePlayerBodyAnimation animationType = ePlayerBodyAnimation(i);
+			pBody.SetAnimation(animationType, mvAnimations[animationType]);
+		}
+
+		pBody.SetYawBones(mvYawBones, mvYawBoneWeights, mvYawBoneAxes);
+		pBody.SetPitchBones(mvPitchBones, mvPitchBoneWeights, mvPitchBoneAxes);
+		pBody.SetShakeBones(mvShakeBones, mvShakeBoneWeights, mvShakeBoneAxes);
+		pBody.SetArmControlBones(msLeftArmPitchBone, mvLeftArmPitchAxis, mvLeftArmYawAxis, msRightArmPitchBone, mvRightArmPitchAxis, mvRightArmYawAxis);
+		pBody.SetYawLimit(mfYawSoftLimit, mfYawHardLimit, mfCrouchYawSoftLimit, mfCrouchYawHardLimit);
+		pBody.SetAlignYawInstantly(mbAlignYawInstantly);
+		pBody.SetMinRunSpeed(mfMinRunSpeed);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_AttachProp()
+	{
+		tString sProp = cScript_GetGlobalArgString(0);
+		tString sSocket = cScript_GetGlobalArgString(1);
+		bool bUseParentBoneRotation = cScript_GetGlobalArgBool(2);
+		bool bReplacePrevProp = cScript_GetGlobalArgBool(3);
+		
+		if(sProp == "") return;
+		
+		iLuxEntity @pProp = cLux_GetCurrentMap().GetEntityByName(sProp);
+		if(pProp is null)
+		{
+			Error("Could not find entity '"+sProp+"' to be attached to player hands");
+			return;
+		}
+		
+		iLuxEntity @pPrevProp = null;
+		
+		if (bReplacePrevProp)
+		{
+			for (uint i = 0; i < mvSocketAttachments.length(); i++)
+			{
+				if (mvSocketAttachments[i].msSocket == sSocket) 
+				{
+					@pPrevProp = cLux_ID_Entity(mvSocketAttachments[i].m_idEntity);
+					if(pPrevProp !is pProp) mvSocketAttachments.removeAt(i);
+					break;
+				}
+			}
+		}
+		
+		if(pPrevProp !is pProp)
+		{
+			if(pPrevProp !is null)
+			{
+				pPrevProp.RemoveEntityAttachment();
+				pPrevProp.SetActive(false);
+			} 
+			
+			if(pProp.GetMainBody() !is null)
+			{
+				pProp.GetMainBody().SetCollideCharacter(false);
+				pProp.GetMainBody().SetCollide(false);
+			}
+			
+			pProp.AttachToSocket(mBaseObj, sSocket, true, true, true);
+			pProp.SetActive(true);
+			
+			cPlayerBodySocketAttachment attachment;
+			attachment.m_idEntity  = pProp.GetID();
+			attachment.msSocket = sSocket;
+			attachment.mbUseParentBoneRotation = bUseParentBoneRotation;
+			mvSocketAttachments.push_back(attachment);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_DetachProp()
+	{
+		tString sProp = cScript_GetGlobalArgString(0);
+		
+		iLuxEntity @pTargetProp = null;
+		for (uint i = 0; i < mvSocketAttachments.length(); i++)
+		{
+			if (mvSocketAttachments[i].m_idEntity == tID_Invalid) 
+				continue;
+				
+			iLuxEntity @pAttachProp = cLux_ID_Entity(mvSocketAttachments[i].m_idEntity);
+			if (pAttachProp !is null && pAttachProp.GetName()==sProp) 
+			{
+				@pTargetProp = pAttachProp;
+				mvSocketAttachments.removeAt(i);
+				break;
+			}
+		}
+			
+		if(pTargetProp !is null)
+		{
+			pTargetProp.SetActive(false);
+			pTargetProp.RemoveEntityAttachment();
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_FreeSocket()
+	{
+		tString sSocket = cScript_GetGlobalArgString(0);
+		
+		tID idCurrentProp = tID_Invalid;
+		for (uint i = 0; i < mvSocketAttachments.length(); i++)
+		{
+			if (mvSocketAttachments[i].msSocket == sSocket) 
+			{
+				idCurrentProp = mvSocketAttachments[i].m_idEntity;
+				mvSocketAttachments.removeAt(i);
+				break;
+			}
+		}
+			
+		if(idCurrentProp!=tID_Invalid)
+		{
+			iLuxEntity @pAttachProp = cLux_ID_Entity(idCurrentProp);
+			if(pAttachProp !is null)
+			{
+				pAttachProp.SetActive(false);
+				pAttachProp.RemoveEntityAttachment();	
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetHandPlacementActive()
+	{
+		mpHandPlacement.SetActive(cScript_GetGlobalArgBool(0));
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetOnAfterAnimUpdateCallbackState()
+	{
+		msOnAfterAnimUpdateCallbackState = cScript_GetGlobalArgString(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	//cLuxEdgeGlow@ mpEdgeGlow;
+	
+	array<tString> mvAnimations;
+	array<tString> mvYawBones;
+	array<float> mvYawBoneWeights;
+	array<cVector3f> mvYawBoneAxes;
+	array<tString> mvPitchBones;
+	array<float> mvPitchBoneWeights;
+	array<cVector3f> mvPitchBoneAxes;
+	array<tString> mvShakeBones;
+	array<float> mvShakeBoneWeights;
+	array<cVector3f> mvShakeBoneAxes;
+	tString msLeftArmPitchBone;
+	cVector3f mvLeftArmPitchAxis;
+	cVector3f mvLeftArmYawAxis;
+	tString msRightArmPitchBone;
+	cVector3f mvRightArmPitchAxis;
+	cVector3f mvRightArmYawAxis;
+	float mfYawSoftLimit;
+	float mfYawHardLimit;
+	float mfCrouchYawSoftLimit;
+	float mfCrouchYawHardLimit;
+	float mfMinRunSpeed;
+	bool mbAlignYawInstantly;
+	
+	tString msOnAfterAnimUpdateCallbackState = "";
+	
+	array<cFootstep_Foot> mvFootstepFeet;
+	
+	cLuxFootPlacement@ mpFootPlacement;
+	cLuxHandPlacement@ mpHandPlacement;
+	
+	array<cPlayerBodySocketAttachment> mvSocketAttachments;
+	
+	//------------------------------------------------------------
+		
+}	

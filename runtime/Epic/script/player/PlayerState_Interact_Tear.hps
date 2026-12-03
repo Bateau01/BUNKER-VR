@@ -1,0 +1,743 @@
+#include "player/PlayerState_Interact_RotateBase.hps"
+#include "helpers/helper_player.hps"
+#include "helpers/helper_effects.hps"
+#include "Prop_Tear.hps"
+
+/////////////////////////////////////////
+// SETTINGS
+/////////////////////////////////////////
+
+//------------------------------------------------------------
+
+const float gfTearLookMul = 100.f;
+const float gfTearMoveMul = 10.f;
+const float gfTearMinMoveSpeed = 0.1f;
+const float gfTearMaxMoveSpeed = 2.25f;
+
+//------------------------------------------------------------
+
+class cScrPlayerState_Interact_Tear : iScrPlayerState_Interact, iScrPlayerState_Interface
+{
+#if BUNKER_VR
+    // Batch C1: native Tear owns the joint, PID motor, health, sounds, range
+    // exit, tear threshold (fraction >= .95) and torn callback. VR replaces
+    // only the mouse-derived speed add (GetSpeedAdd) and the desktop
+    // Interact-held gate while the initiating hand owns the piece.
+    [nosave] bool mbBVRTear=false;
+    [nosave] array<bool> mBVRTearHands={false,false};
+    [nosave] uint64 mlBVRTearEpoch=0;
+    [nosave] array<cVector3f> mvBVRTearOffset(2),mvBVRTearLocal(2),mvBVRTearPreviousTarget(2);
+    [nosave] float mfBVRTearAdd=0;
+    // R88u (headset 11320, video 06:10-06:27: a barricade board stayed nailed for ~10 s of pulling): the native
+    // Update zeroes mfTearSpeed and restores health (>= .2) on ANY update whose speed add is 0, and the VR add was 0
+    // on every update without a positive pull (hand jitter under 2 mm, a momentarily wrong-way error, a rebase), so
+    // progress was wiped many times a second. The last positive add is kept, decaying x0.85 per 1/60 s, for up to
+    // .25 s of such updates before 0 is sent. A hand that never pulled positively still sends 0 (no tear at rest).
+    [nosave] float mfBVRTearHeldAdd=0,mfBVRTearIdle=0;
+    [nosave] uint mlBVRTearReports=0;[nosave] uint64 mlBVRTearReportEpoch=0;[nosave] float mfBVRTearReportWait=0;
+    // R88j (user decision 2026-11-28 "Freeze holds", mechanism grips; hold_freeze.h): per hand, held through a
+    // headset input loss and not yet re-based on the returned controller.
+    [nosave] array<bool> mBVRTearFrozen={false,false};
+    void _Global_BunkerVRProbeTearHands()
+    {
+        cScript_SetGlobalReturnInt((mBVRTearHands[0]?1:0)+(mBVRTearHands[1]?2:0));
+    }
+    void BunkerVRTearRelease(uint side)
+    {
+        if(mBVRTearHands[side])cLux_VR_ClearDoorHand(mlBVRTearEpoch,side);
+        mBVRTearHands[side]=false;mBVRTearFrozen[side]=false;
+    }
+    void BunkerVRTearClear()
+    {
+        BunkerVRTearRelease(0);BunkerVRTearRelease(1);
+        mbBVRTear=false;mlBVRTearEpoch=0;mfBVRTearAdd=0;mfBVRTearHeldAdd=0;mfBVRTearIdle=0;
+    }
+    void _Global_BunkerVRTearStart()
+    {
+        cScript_SetGlobalReturnBool(false);
+        uint side=uint(cScript_GetGlobalArgInt(0));
+        if(side>1 || mBVRTearHands[side] || cLux_GetPlayer().GetCurrentStateId()!=ePlayerState_Tear ||
+           mPropID!=cScript_GetGlobalArgID(1))return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(mbBVRTear && (mlBVRTearEpoch!=epoch || mBodyID!=cScript_GetGlobalArgID(3)))return;
+        cMatrixf grip;float trigger=0,squeeze=0;
+        if(cLux_VR_ControllerFrame(epoch,side,grip,trigger,squeeze)==0 || squeeze<.28f)return;
+        iPhysicsBody@ body=cLux_ID_Body(mBodyID);
+        if(body is null || cLux_ID_Prop(mPropID) is null)return;
+        if(!cLux_VR_DoorHand(epoch,side,mBodyID,body.GetWorldMatrix(),true))return;
+        cVector3f point=cScript_GetGlobalArgVector3f(2);
+        mvBVRTearLocal[side]=cMath_MatrixMul(cMath_MatrixInverse(body.GetWorldMatrix()),point);
+        mvBVRTearOffset[side]=cMath_MatrixMul(cMath_MatrixInverse(grip),point);
+        mvBVRTearPreviousTarget[side]=point;
+        mlBVRTearEpoch=epoch;mBVRTearHands[side]=true;mbBVRTear=true;
+        cLux_VR_WeaponFeedback(epoch,side,2);
+        cScript_SetGlobalReturnBool(true);
+    }
+    bool BunkerVRTearPrepare(float dt)
+    {
+        if(!mbBVRTear)return true;
+        bool sameEpoch=mlBVRTearEpoch==cLux_VR_GetEpoch();
+        // R88j: during a headset input loss the kept hand(s) stay on the piece with no pull (no tear progress, no
+        // torn callback); a hand the freeze did not keep lets go as before. Re-based at the return.
+        bool anyFrozen=false;
+        for(uint side=0;sameEpoch && side<2;++side)
+            if(mBVRTearHands[side] && cLux_VR_MechanismFrozen(mlBVRTearEpoch,side)){mBVRTearFrozen[side]=true;anyFrozen=true;}
+        if(anyFrozen)
+        {
+            iPhysicsBody@ frozenBody=cLux_ID_Body(mBodyID);
+            for(uint side=0;side<2;++side)
+            {
+                if(!mBVRTearHands[side])continue;
+                if(!mBVRTearFrozen[side] || !cLux_VR_MechanismFrozen(mlBVRTearEpoch,side)){BunkerVRTearRelease(side);mBVRTearFrozen[side]=false;continue;}
+                if(frozenBody !is null)cLux_VR_DoorHandBody(mlBVRTearEpoch,side,frozenBody);
+            }
+            mfBVRTearAdd=0;mvMoveAdd=cVector2f(0);
+            return true;
+        }
+        cLuxProp@ prop=sameEpoch && cLux_VR_InteractionEnabled()?cLux_ID_Prop(mPropID):null;
+        iPhysicsBody@ body=prop is null?null:cLux_ID_Body(mBodyID);
+        iPhysicsJoint@ joint=body is null?null:prop.GetJoint(mlJointIndex);
+        cVector3f bestRotate=cVector3f(0);
+        float strongest=0.f;
+        for(uint side=0;joint !is null && side<2;++side)
+        {
+            if(!mBVRTearHands[side])continue;
+            cMatrixf grip;float trigger=0,squeeze=0;
+            if(cLux_VR_ControllerFrame(mlBVRTearEpoch,side,grip,trigger,squeeze)==0 || squeeze<.28f ||
+               !cLux_VR_DoorHand(mlBVRTearEpoch,side,mBodyID,body.GetWorldMatrix(),false))
+            {BunkerVRTearRelease(side);continue;}
+            cLux_VR_DoorHandBody(mlBVRTearEpoch,side,body);
+            cVector3f anchor=cMath_MatrixMul(body.GetWorldMatrix(),mvBVRTearLocal[side]);
+            cVector3f target=cMath_MatrixMul(grip,mvBVRTearOffset[side]);
+            if(mBVRTearFrozen[side])
+            {
+                // R88j: the first update with the returned input: re-based where the controller is now (SOMA EO).
+                mBVRTearFrozen[side]=false;
+                mvBVRTearOffset[side]=cMath_MatrixMul(cMath_MatrixInverse(grip),anchor);
+                mvBVRTearPreviousTarget[side]=anchor;continue;
+            }
+            cVector3f delta=target-mvBVRTearPreviousTarget[side];
+            if(delta.SqrLength()>.12f*.12f)
+            {
+                mvBVRTearOffset[side]=cMath_MatrixMul(cMath_MatrixInverse(grip),anchor);
+                mvBVRTearPreviousTarget[side]=anchor;continue;
+            }
+            mvBVRTearPreviousTarget[side]=target;
+            cVector3f error=target-anchor;
+            if(error.SqrLength()>.6f*.6f){BunkerVRTearRelease(side);continue;}
+            if(error.SqrLength()<.002f*.002f)continue;
+            cVector3f rotate;
+            float pull=BunkerVRTearPull(joint,anchor,error,rotate);
+            if(pull>strongest){strongest=pull;bestRotate=rotate;}
+        }
+        if(joint is null || (!mBVRTearHands[0] && !mBVRTearHands[1]))
+        {
+            BunkerVRTearClear();
+            if(sameEpoch)cLux_GetPlayer().ChangeState(mlPreviousState);
+            return false;
+        }
+        if(bestRotate.SqrLength()>.5f)prop.SetVarVector3f("TearRotateDir",bestRotate);
+        float add=cMath_Clamp(strongest*40.f,0.f,4.f);
+        // R88u: hold the last positive add through short idle / wrong-way updates (see mfBVRTearHeldAdd).
+        if(add>0.f){mfBVRTearHeldAdd=add;mfBVRTearIdle=0.f;}
+        else if(mfBVRTearHeldAdd>0.f)
+        {
+            mfBVRTearIdle+=dt;
+            if(mfBVRTearIdle<=.25f){mfBVRTearHeldAdd*=cMath_Pow(.85f,dt*60.f);add=mfBVRTearHeldAdd;}
+            else mfBVRTearHeldAdd=0.f;
+        }
+        mfBVRTearAdd=add;
+        // R88u troubleshooting: what the tear receives, bounded (24 lines per map, at most 4 per second).
+        if(mlBVRTearReportEpoch!=mlBVRTearEpoch){mlBVRTearReportEpoch=mlBVRTearEpoch;mlBVRTearReports=0;mfBVRTearReportWait=0.f;}
+        mfBVRTearReportWait-=dt;
+        if(mlBVRTearReports<24 && mfBVRTearReportWait<=0.f)
+        {
+            ++mlBVRTearReports;mfBVRTearReportWait=.25f;
+            cScript_RunGlobalFunc(prop.GetName(),"cScrPropTear","_Global_GetJointFraction");
+            float fraction=cScript_GetGlobalReturnFloat();
+            LogNewLine("BunkerVR tear step: prop="+prop.GetName()+" type="+int(mTearType)+" hands="+(mBVRTearHands[0]?1:0)+(mBVRTearHands[1]?1:0)+
+                " pull="+strongest+" add="+add+" held="+mfBVRTearHeldAdd+" idle="+mfBVRTearIdle+" fraction="+fraction+" health="+mfHealth);
+        }
+        mvMoveAdd=cVector2f(0);
+        return true;
+    }
+    float BunkerVRTearPull(iPhysicsJoint@ joint,const cVector3f &in anchor,const cVector3f &in error,cVector3f &out rotate)
+    {
+        rotate=cVector3f(0);
+        cVector3f pin=joint.GetPinDir();pin.Normalize();
+        cVector3f arm=anchor-joint.GetPivotPoint();
+        // Same quantity the native GetSpeedAdd derives from the mouse, taken
+        // from the hand's pull at the gripped point (positive = tearing).
+        float add=0;
+        if(mTearType==eTearType_Slide)add=cMath_Vector3Dot(error,pin);
+        else if(mTearType==eTearType_Hinge)
+        {
+            if(arm.SqrLength()>.0001f)arm.Normalize();
+            add=-cMath_Vector3Dot(cMath_Vector3Cross(arm,error),pin);
+            // R88u: the native mouse mapping (GetSpeedAdd, eTearType_Hinge) pushes along (up+forward) for a vertical
+            // mouse move, so a straight back-and-down pull levers the board; the hand's pull mapped the same way
+            // (its up/forward share along up+forward, its right share along right) also counts.
+            cCamera@ cam=cLux_GetPlayer().GetCamera();
+            if(cam !is null)
+            {
+                cVector3f up=cam.GetUp(),forward=cam.GetForward(),right=cam.GetRight();
+                float vertical=(cMath_Vector3Dot(error,up)+cMath_Vector3Dot(error,forward))*.5f;
+                cVector3f push=(up+forward)*vertical+right*cMath_Vector3Dot(error,right);
+                add=cMath_Max(add,-cMath_Vector3Dot(cMath_Vector3Cross(arm,push),pin));
+            }
+        }
+        else
+        {
+            if(arm.SqrLength()>.0001f)arm.Normalize();
+            rotate=cMath_Vector3Cross(arm,error);
+            if(rotate.SqrLength()>.0000001f)
+            {
+                rotate.Normalize();
+                add=error.Length();
+            }
+        }
+        return add;
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		iScrPlayerState_Interact::Init();		
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// USER SETTINGS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void LoadUserConfig() override
+	{
+		iScrPlayerState_Interact::LoadUserConfig();
+	}
+	
+	void SaveUserConfig() override
+	{
+		iScrPlayerState_Interact::SaveUserConfig();
+	}	
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ENTER MAP
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnMapEnter(cLuxMap @apMap)
+	{
+	
+	}
+	void OnMapLeave(cLuxMap @apMap)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void CreateWorldEntities(cLuxMap @apMap)
+	{
+	
+	}
+	void DestroyWorldEntities(cLuxMap @apMap)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL FUNCTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupTear()
+	{
+		///////////////////
+		// Get basic params & setup
+		SetupInteractVars();
+		
+		///////////////////
+		// Get the parameters
+		mfMoveSpeedFactor = cScript_GetGlobalArgFloat(3);
+		mfMoveSlowDownSpeed = cScript_GetGlobalArgFloat(4);
+		mfHealthLossFactor = cScript_GetGlobalArgFloat(5);
+		mlJointIndex = cScript_GetGlobalArgInt(6);
+        msTearPropName = cScript_GetGlobalArgString(7);
+		mbHealthTearOnly = cScript_GetGlobalArgBool(8);
+		mbCanBeTorn = cScript_GetGlobalArgBool(9);
+		mfPlayerMoveSpeedMul = cScript_GetGlobalArgFloat(10);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnEnterState(int alPrevStateId)
+	{
+		EnterInteractState(alPrevStateId);
+	
+		///////////////////
+		// Player setup
+		cScript_SetGlobalVarBool("Climb_Allowed", false);
+		
+		///////////////////
+		// Reset data
+		mfTearSpeed = 0;
+		mvMoveAdd = cVector2f(0);
+		mfHealth = 1.f;
+		mfPrevAngle = 0.f;
+
+		///////////////////
+		// Setup body
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		mbHasGravity = pBody.GetGravity();
+		pBody.SetGravity(false);
+		
+		///////////////////
+		// Get max distance
+		iPhysicsJoint@ pJoint = cLux_ID_Prop(mPropID).GetJoint(mlJointIndex);
+		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
+		mfMaxDistance = cMath_Vector3Dist(pCharBody.GetFeetPosition(), pJoint.GetPivotPoint());
+		mfMaxDistance = mfMaxDistance * 1.2f + 0.5f;
+		
+		///////////////////
+		// Setup type
+		if (cPhysics_ToJointHinge(pJoint) !is null)
+			mTearType = eTearType_Hinge;
+		else if (cPhysics_ToJointSlider(pJoint) !is null)
+			mTearType = eTearType_Slide;
+		else if (cPhysics_ToJointBall(pJoint) !is null)
+			mTearType = eTearType_Ball;
+			
+		///////////////////
+		// Move state
+		mBaseObj.mpPlayer.GetCurrentMoveState().SetAutoUpdateSpeedSettings(false);
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnLeaveState(int alNextStateId)
+	{			
+#if BUNKER_VR
+        BunkerVRTearClear();
+#endif
+		LeaveInteractState();
+		
+		if(cLux_ID_Prop(mPropID) is null) return;
+	
+		cLux_ID_Body(mBodyID).SetGravity(mbHasGravity);
+
+		///////////////////
+		// Resets some general stuff
+		ResetPropInteractVars();
+		
+		///////////////////
+		// Player set back to normal
+		cScript_SetGlobalVarBool("Climb_Allowed", true);
+		
+		///////////////////
+		// Move state
+		mBaseObj.mpPlayer.GetCurrentMoveState().SetAutoUpdateSpeedSettings(true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void Reset()
+	{
+	
+	}
+		
+	//------------------------------------------------------------
+	
+	void Update(float afTimeStep)
+	{				
+#if BUNKER_VR
+        if(!BunkerVRTearPrepare(afTimeStep))return;
+#endif
+		if (CheckShouldUpdate()==false) return;
+		
+		UpdateHints(afTimeStep);
+		
+		///////////////////
+		// Check so interact is still pressed.
+		bool bvrRequireDesktopInput=true;
+#if BUNKER_VR
+        bvrRequireDesktopInput=!mbBVRTear;
+#endif
+		if (mbToggleModeActive==false && bvrRequireDesktopInput)
+		{
+			if (cInput_IsTriggered(eAction_Interact)==false)
+			{
+				///////////////////
+				//Change state
+				cLux_GetPlayer().ChangeState(mlPreviousState);			
+				return;
+			}
+		}
+	
+		///////////////////
+		//Set up variables
+		cLuxProp@ pProp = cLux_ID_Prop(mPropID);
+		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
+		iPhysicsJoint@ pJoint = pProp.GetJoint(mlJointIndex);
+		cCamera@ pCam = cLux_GetPlayer().GetCamera();
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		
+		///////////////////
+		//Check if out of range
+		float fDistance = cMath_Vector3Dist(pCharBody.GetFeetPosition(), pJoint.GetPivotPoint());
+		if (fDistance > mfMaxDistance)
+		{
+			cLux_GetPlayer().ChangeState(mlPreviousState);
+			return;
+		}
+		
+		///////////////////
+		// Limit player move speed
+		cVector3f[] vCharDirs = { pCharBody.GetForward(), pCharBody.GetRight() };
+		cVector3f vPlayerMoveDir = cMath_Vector3Normalize(vCharDirs[0] * -mvMoveAdd.y + vCharDirs[1] * mvMoveAdd.x);
+		
+		for (int i = 0; i < 2; ++i)
+		{			
+			float fSpeed = cMath_Vector3Project(pBody.GetLinearVelocity(), vCharDirs[i]).Length();
+			fSpeed = cMath_Clamp(fSpeed * mfPlayerMoveSpeedMul, gfTearMinMoveSpeed, gfTearMaxMoveSpeed);
+			fSpeed *= cMath_Sign(cMath_Vector3Dot(vPlayerMoveDir, vCharDirs[i]));
+						
+			pCharBody.SetMaxPositiveMoveSpeed(eCharDir(i), cMath_Max(fSpeed, 0.f));
+			pCharBody.SetMaxNegativeMoveSpeed(eCharDir(i), cMath_Min(fSpeed, 0.f));
+		}
+		
+		///////////////////
+		// Check if successfully torn	
+		cScript_RunGlobalFunc(pProp.GetName(), "cScrPropTear", "_Global_GetJointFraction");
+		float fFract = cScript_GetGlobalReturnFloat();
+		
+		if (mbCanBeTorn && (mbHealthTearOnly == false && fFract >= 0.95 || mfHealth <= 0) && mfTearSpeed > 0)
+		{	
+			cLux_GetPlayer().ChangeState(mlPreviousState);
+			
+			Player_SetLookSpeedMul(0.f);
+			Player_FadeLookSpeedMulTo(1.f, 0.3f);
+			Effect_Shake_Start(0.008, 0, 0, 0.2);
+			
+			cScript_SetGlobalArgInt(0, pBody.GetUniqueID());
+			cScript_SetGlobalArgVector3f(1, mvFocusPos);
+			cScript_RunGlobalFunc(pProp.GetName(), "cScrPropTear", "_Global_Tear");			
+			return;
+		}
+		
+		///////////////////
+		//Show no crosshair!
+		Player_SetCrossHairState(eCrossHairState_None);
+		
+		///////////////////
+		//Get vectors and speed
+		float fSpeedAdd = GetSpeedAdd(pCam, pJoint);
+#if BUNKER_VR
+        if(mbBVRTear)fSpeedAdd=mfBVRTearAdd;
+#endif
+				
+		///////////////////
+		//Slow down the speed based on distance torn and angle
+		cScript_RunGlobalFunc(pProp.GetName(), "cScrPropTear", "_Global_GetJointAngle");		
+		float fAngle = cScript_GetGlobalReturnFloat();
+		
+		bool bApplySlowDown = fAngle > mfPrevAngle;
+		mfPrevAngle = fAngle;
+		
+		if (fSpeedAdd == 0) 
+		{
+			mfTearSpeed = 0;
+			mfHealth = cMath_Max(mfHealth, 0.2f); //restore health to avoid tearing instantly next time a movement is made
+		}
+		else if (mfTearSpeed > 0) 
+		{
+			if (bApplySlowDown)
+			{
+				mfTearSpeed -= mfMoveSlowDownSpeed * afTimeStep;
+				float retention = cMath_Max(1.f - fFract, 0.5f);
+#if BUNKER_VR
+                // The stock retention is per 60 Hz tick. Shorter steps retain the same fraction per 1/60 s
+                // (r^(dt*60): the square root at 120 Hz, not hard-coded to it); 60 Hz keeps the stock line.
+                if(mbBVRTear && afTimeStep < .0125f)retention=cMath_Pow(retention,afTimeStep*60.f);
+#endif
+				mfTearSpeed *= retention;
+			}			
+		}
+		
+		if (mfTearSpeed < 0) 
+			mfTearSpeed = 0;
+
+		///////////////////
+		//Change the speed and cap it o max if needed
+		mfTearSpeed += fSpeedAdd * mfMoveSpeedFactor * afTimeStep;	
+		mfTearSpeed = cMath_Clamp(mfTearSpeed, -1.f, 1.f);
+		
+		// Set speed on tear prop
+		pProp.SetVarFloat("TearSpeed", mfTearSpeed);
+		
+		if (fSpeedAdd > 0)
+			mfHealth -= mfTearSpeed*afTimeStep*mfHealthLossFactor;
+
+		// Reset
+		mvMoveAdd = cVector2f(0);
+		
+		///////////////////
+		//Check if focus position is outside of screen.
+		CheckOutsideAtScreenEdgeAndMove(afTimeStep);
+	}
+	
+	//------------------------------------------------------------
+	
+	void PostUpdate(float afTimeStep)
+	{
+	}
+		
+	//------------------------------------------------------------
+	
+	bool OnAnalogInput(int alAnalogId, const cVector3f &in avAmount)
+	{
+		///////////////////
+		// Looking
+		if(alAnalogId == eAnalogType_Look)
+		{
+			if (avAmount.SqrLength() < 0.0001) 
+				return false;
+				
+			cLuxInputHandler@ pInput = cLux_GetInputHandler();
+			
+			cVector2f vAmount(avAmount.x, avAmount.y);
+			if (pInput.IsYAxisInverted()) vAmount.y = -vAmount.y;	
+			
+			const float fLookMul = pInput.GetGamepadWasLastDeviceUsed() ? gfTearLookMul * 3.5f : gfTearLookMul;
+			mvMoveAdd += vAmount * fLookMul;
+			return false;
+		}
+		///////////////////
+		// Moving
+		else if(alAnalogId == eAnalogType_Move || alAnalogId == eAnalogType_GamepadMove)
+		{
+			if (avAmount.SqrLength() < 0.01) 
+				return true;
+			
+			cVector2f vAmount(avAmount.x, -avAmount.y);
+			mvMoveAdd += vAmount * gfTearMoveMul;			
+			return true;
+		}
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	bool AllowBuoyancy(iPhysicsBody @apBody)
+	{
+		if(apBody is cLux_ID_Body(mBodyID)) return false;
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// Helpers
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	float GetSpeedAdd(cCamera @apCam, iPhysicsJoint@ apJoint)
+	{        
+		///////////////////
+		// Setup vars
+		cLuxProp@ pProp = cLux_ID_Prop(mPropID);
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		
+		cVector3f vUp = apCam.GetUp();
+		cVector3f vRight = apCam.GetRight();
+		cVector3f vForward = apCam.GetForward();
+		
+		float fSpeedAdd = 0.f;
+		
+		///////////////////
+		// Hinge joint
+		if (mTearType == eTearType_Hinge)
+		{
+			cVector3f vBodyCenter = cMath_MatrixMul(pBody.GetLocalMatrix(), pBody.GetMassCenter());
+			cVector3f vJointToBody =  cMath_Vector3Normalize(vBodyCenter - apJoint.GetPivotPoint());
+
+			cVector3f vPushAmount = (vUp + vForward) * -mvMoveAdd.y + vRight * mvMoveAdd.x;			
+			cVector3f vPushRotateDir = cMath_Vector3Cross(vJointToBody, vPushAmount);
+			
+			fSpeedAdd = -cMath_Vector3Dot(vPushRotateDir, apJoint.GetPinDir());
+			
+			///////////////////
+			// Call a function in swingdoor to play an effect
+			cScript_SetGlobalArgFloat(0, fSpeedAdd);
+			cScript_RunGlobalFunc(cLux_ID_Prop(mPropID).GetName(), "cScrPropTear", "_Global_OnAddSpeed");
+		}
+		
+		///////////////////
+		// Slide joint
+		else if (mTearType == eTearType_Slide)
+		{
+			cVector3f vMouseCamDir = vUp * -mvMoveAdd.y + vRight * mvMoveAdd.x;
+			fSpeedAdd = cMath_Vector3Dot(vMouseCamDir, apJoint.GetPinDir());
+		}
+		
+		///////////////////
+		// Ball joint
+		else if (mTearType == eTearType_Ball)
+		{
+			cVector3f vBodyCenter = cMath_MatrixMul(pBody.GetLocalMatrix(), pBody.GetMassCenter());
+			cVector3f vJointToBody = cMath_Vector3Normalize(vBodyCenter - apJoint.GetPivotPoint());
+
+			cVector3f vTearDir = (vUp + vForward) * -mvMoveAdd.y + vRight * mvMoveAdd.x;			
+			cVector3f vTearRotateDir = cMath_Vector3Normalize(cMath_Vector3Cross(vJointToBody, vTearDir));
+			
+			// Send rotation dir to prop
+			pProp.SetVarVector3f("TearRotateDir", vTearRotateDir);
+		
+			fSpeedAdd = mvMoveAdd.Length();
+		}
+		
+		return fSpeedAdd;
+	}
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool OnAction(int alAction, bool abPressed)
+	{
+		//////////////////////
+		// Accessibility mode
+		if (mbToggleModeActive)
+		{
+			if (abPressed == true &&
+				(alAction == eAction_Interact || alAction == eAction_Throw))
+			{
+				cScript_SetGlobalVarBool("DisableUseItemAction", true);
+				cLux_GetPlayer().ChangeState(mlPreviousState);
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	bool OnExitPressed()
+	{
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// CHARACTER CALLBACK
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void CharBody_GravityCollide(iCharacterBody@ apCharBody, iPhysicsBody@ apBody, cCollideData @apCollideData)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void CharBody_HitGround(iCharacterBody@ apCharBody,const cVector3f &in avVel)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPER METHODS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		apSet.DrawFont(tWString("mfHealth: "+mfHealth), apFont, cVector3f(5,afStartY,0), cVector2f(14), cColor(1,1) );
+		afStartY += 14;
+		apSet.DrawFont(tWString("mfTearSpeed: "+mfTearSpeed), apFont, cVector3f(5,afStartY,0), cVector2f(14), cColor(1,1) );
+		afStartY += 14;
+		
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+		
+	//------------------------------------------------------------
+	
+	float mfMoveSpeedFactor;
+	float mfMoveSlowDownSpeed;
+	float mfPlayerMoveSpeedMul;
+	float mfHealthLossFactor;
+	
+	int mlJointIndex;
+	bool mbHasGravity;
+
+	float mfMaxDistance;
+	float mfHealth;
+	
+	bool mbHealthTearOnly;
+	bool mbCanBeTorn;
+
+	cVector3f mvJointRight;
+	cVector3f mvJointForward;
+	
+	cVector2f mvMoveAdd;
+	
+	float mfTearSpeed;
+	float mfPrevAngle;
+	
+	eTearType mTearType;
+    
+    tString msTearPropName;
+			
+	//------------------------------------------------------------
+	
+}

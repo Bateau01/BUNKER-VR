@@ -1,0 +1,304 @@
+#include "player/PlayerState_Interact_RotateBase.hps"
+
+/////////////////////////////////////////
+// SETTINGS
+/////////////////////////////////////////
+
+//------------------------------------------------------------
+
+
+
+//------------------------------------------------------------
+
+class cScrPlayerState_Interact_SwingDoor : iScrPlayerState_Interact_RotateBase, iScrPlayerState_Interface
+{
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void InitRotateBase()
+	{
+		mfMovementToMoveAddFactor = 1;
+		mfStartOpenAmount = 0.f;
+		msHint = "HintDoors";
+		mbSwingDoorHintGiven = false;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// USER SETTINGS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void LoadUserConfig() override
+	{
+		iScrPlayerState_Interact::LoadUserConfig();
+	}
+	
+	void SaveUserConfig() override
+	{
+		iScrPlayerState_Interact::SaveUserConfig();
+	}	
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ENTER MAP
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnMapEnter(cLuxMap @apMap)
+	{
+	
+	}
+	void OnMapLeave(cLuxMap @apMap)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void CreateWorldEntities(cLuxMap @apMap)
+	{
+	
+	}
+	void DestroyWorldEntities(cLuxMap @apMap)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL FUNCTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupSwingDoor()
+	{
+		////////////////////////////////
+		// Get basic params & setup
+		SetupInteractVars();
+		
+		////////////////////////////////
+		// Get the parameters
+		mfMoveMaxSpeed = cScript_GetGlobalArgFloat(3);
+		mfMoveSpeedFactor = cScript_GetGlobalArgFloat(4);
+		mfMoveSlowDownFactor = cScript_GetGlobalArgFloat(5);
+		mfStartPushSpeed = cScript_GetGlobalArgFloat(6);
+		msSwingDoorName = cScript_GetGlobalArgString(7);
+		
+		//If there is a start push thingie, make sure the reset of speed is turned off while the push happens.
+		if(mfStartPushSpeed != 0)
+		{
+			mfStartPushSpeedTime = 0.5f;
+			mbResetSpeedWhenNoMouseMovement = false;
+		}
+		else
+		{
+			mfStartPushSpeedTime = 0;
+		}
+		
+		if(mbUseNewWay)
+		{
+			Setup_Base_Rotate();
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	void EnterRotateBase(int alPrevStateId)
+	{		
+		if(mbUseNewWay == false)
+		{
+			mfRotSpeed = mfStartPushSpeed; //Give a push at the start in the direction!
+		}
+		
+		if (mbSwingDoorHintGiven == false)	
+			mfStartOpenAmount = SwingDoor_GetOpenAmount(msSwingDoorName);
+	}
+	
+	//------------------------------------------------------------
+	
+	void LeaveRotateBase(int alNextStateId)
+	{
+		mbResetSpeedWhenNoMouseMovement = true; //Make sure this is true (in case the start push speed was not up.
+		
+		// Allow hint to be given again if door state hasn't changed much
+		if (cMath_Abs(SwingDoor_GetOpenAmount(msSwingDoorName) - mfStartOpenAmount) < 0.1f && mbSwingDoorHintGiven == false)
+			Hint_RemoveFromGiven("Hints", msHint);
+		else
+			mbSwingDoorHintGiven = true;
+	}
+		
+	//------------------------------------------------------------
+	
+	void PostUpdate(float afTimeStep)
+	{
+		if(mfStartPushSpeedTime<=0) return;
+		
+		mfStartPushSpeedTime -= afTimeStep;
+		if(mfStartPushSpeedTime<=0) mbResetSpeedWhenNoMouseMovement = true;
+	}
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// IMPLEMENTED
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	float GetSpeedAdd(cCamera @apCam)
+	{	
+#if BUNKER_VR
+        if(mbBVRDoor)
+            return 0;
+#endif
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		iPhysicsJoint@ pJoint = cLux_ID_Joint(mJointID);
+		cVector3f vBodyCenter = cMath_MatrixMul(pBody.GetLocalMatrix(), pBody.GetMassCenter());
+		cVector3f vJointToBody =  cMath_Vector3Normalize(vBodyCenter - pJoint.GetPivotPoint());
+        
+		cVector3f vUp = apCam.GetUp();
+		cVector3f vRight = apCam.GetRight();
+		cVector3f vForward = apCam.GetForward();
+        
+        ////////////////////////////////
+        // Adjust dirs if hatch for smoother interaction
+        cScript_RunGlobalFunc(msSwingDoorName, "cScrPropSwingDoor", "_Global_IsHatch");
+        bool bIsHatch = cScript_GetGlobalReturnBool();
+        if (bIsHatch)
+        {
+            vUp = cVector3f_Up;
+            vRight = cMath_Vector3Normalize(cVector3f(vRight.x, 0.f, vRight.z));
+            vForward = cMath_Vector3Normalize(cVector3f(vForward.x, 0.f, vForward.z));
+        } 
+
+		cVector3f vPushAmount = (vUp + vForward) * -mvMoveAdd.y + vRight * mvMoveAdd.x;
+		cVector3f vPushRotateDir = cMath_Vector3Cross(vJointToBody, vPushAmount);
+
+		float fSpeedAdd = 0;
+		
+		cScript_RunGlobalFunc(msSwingDoorName, "cScrPropSwingDoor", "_Global_HatchIgnorePlayerPosition");
+        bool bIgnorePlayerPosition = cScript_GetGlobalReturnBool();
+		
+		/////////////
+		// Easy Hatch 
+		// (Special mode that won't take the player's pos into account
+		if (bIsHatch && bIgnorePlayerPosition)
+		{
+			//TODO: Figure out a better way to set the direction.
+			float fDir = 0;
+			iPhysicsJointHinge@ pHinge = cast<iPhysicsJointHinge>(pJoint);
+			if (pHinge.GetMaxAngle() > 0) fDir = 1;
+			else if (pHinge.GetMinAngle() < 0) fDir = -1;
+			
+			fSpeedAdd = fDir * mvMoveAdd.y;
+		}
+		//////////////////
+		// Normal Behavior
+		else
+		{
+			fSpeedAdd = cMath_Vector3Dot(vPushRotateDir, pJoint.GetPinDir());
+		}
+		
+		
+		
+		////////////////
+		// Call a function in swingdoor to play an effect
+		cScript_SetGlobalArgFloat(0, fSpeedAdd);
+		cScript_RunGlobalFunc(msSwingDoorName, "cScrPropSwingDoor", "_Global_OnAddSpeed");
+		
+		return fSpeedAdd;
+	}
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool OnExitPressed()
+	{
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// CHARACTER CALLBACK
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void CharBody_GravityCollide(iCharacterBody@ apCharBody, iPhysicsBody@ apBody, cCollideData @apCollideData)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void CharBody_HitGround(iCharacterBody@ apCharBody,const cVector3f &in avVel)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPER METHODS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		apSet.DrawFont(tWString("RotSpeed:"+mfRotSpeed), apFont, cVector3f(5,afStartY,0), cVector2f(14), cColor(1,1) );
+		afStartY += 14;
+		
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool mbSwingDoorHintGiven;
+	float mfStartOpenAmount;
+	float mfStartPushSpeed;
+	float mfStartPushSpeedTime;
+	tString msSwingDoorName;
+	
+	//------------------------------------------------------------
+		
+}

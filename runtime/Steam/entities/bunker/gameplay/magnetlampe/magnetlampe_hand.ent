@@ -1,0 +1,126 @@
+<Entity>
+    <ModelData>
+        <Entities>
+            <SpotLight ID="4" Name="SpotLight_noshadows" CreStamp="1487612037" ModStamp="1675851260" WorldPos="0.0399521 0.0164553 0.0571061" Rotation="-2.39072e-07 3.14159 0.785398" Scale="1 1 1" CastShadows="false" ShadowResolution="Low" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="8" Gobo="player_flashlight.dds" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="1 0.775177 0.585938 1" FlickerActive="false" FlickerOnMinLength="0" FlickerOnMaxLength="0" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0.83 0.794 0.674 1" FlickerOffRadius="12" FlickerFade="true" FlickerOnFadeMinLength="0.2" FlickerOnFadeMaxLength="0.7" FlickerOffFadeMinLength="0.2" FlickerOffFadeMaxLength="0.7" CastDiffuseLight="true" CastSpecularLight="true" Brightness="0.18" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="0.8" FOV="1.48353" Aspect="1" NearClipPlane="0.1" SpotFalloffPow="1" ShadowFadeRange="-1" ShadowCasterDistance="6" ShadowUpdatePriority="10" ConnectedLightMaskID="4294967295" />
+            <PointLight ID="5" Name="Light_Point_1" CreStamp="1518101458" ModStamp="1623052113" WorldPos="0.14588 -0.2323 0.454351" Rotation="0 4.71239 0" Scale="1 1 1" CastShadows="false" ShadowResolution="High" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="1" Gobo="" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="0.982422 0.810855 0.579475 1" FlickerActive="false" FlickerOnMinLength="0" FlickerOnMaxLength="0" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0 0 0 1" FlickerOffRadius="0" FlickerFade="false" FlickerOnFadeMinLength="0" FlickerOnFadeMaxLength="0" FlickerOffFadeMinLength="0" FlickerOffFadeMaxLength="0" CastDiffuseLight="false" CastSpecularLight="true" Brightness="1.5" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="1" ConnectedLightMaskID="4294967295" />
+            <ParticleSystem ID="21" Name="PS_3" CreStamp="1518104626" ModStamp="1675852548" WorldPos="0.000595354 0.0219609 0.305305" Rotation="1.5708 -0.677327 1.5708" Scale="1 1 1" File="D:/SVN Repositories/Bunker/redist/particles/dust/dust_magnetlampe.ps" Color="1 1 1 1" Brightness="0.25" FadeAtDistance="true" MinFadeDistanceStart="1" MaxFadeDistanceStart="100" MinFadeDistanceEnd="5" MaxFadeDistanceEnd="110" Static="false" CulledByDistance="true" CulledByFog="true" ConnectLight="SpotLight_1" />
+            <SpotLight ID="32" Name="SpotLight_1" CreStamp="1550589063" ModStamp="1675851253" WorldPos="0.043521 0.0232901 0.031357" Rotation="-4.34139e-07 3.14159 0.785398" Scale="1 1 1" CastShadows="true" ShadowResolution="High" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="12" Gobo="D:/amnesia2/redist/mods/official_the_bunker/assets/entities/nonexclusive/gameplay/magnetlampe/player_flashlight_magnet.dds" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="1 0.732285 0.433594 0.588235" FlickerActive="false" FlickerOnMinLength="0" FlickerOnMaxLength="0" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0.83 0.794 0.674 1" FlickerOffRadius="12" FlickerFade="true" FlickerOnFadeMinLength="0.2" FlickerOnFadeMaxLength="0.7" FlickerOffFadeMinLength="0.2" FlickerOffFadeMaxLength="0.7" CastDiffuseLight="true" CastSpecularLight="true" Brightness="2.5" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="0.5" FOV="1.0472" Aspect="1" NearClipPlane="0.1" SpotFalloffPow="1" ShadowFadeRange="-1" ShadowCasterDistance="6" ShadowUpdatePriority="10" ConnectedLightMaskID="4294967295" />
+            <PointLight ID="49" Name="Light_Point_3" CreStamp="1623246595" ModStamp="1623254203" WorldPos="-0.0154908 0.0202825 0.15034" Rotation="0 4.71239 0" Scale="1 1 1" CastShadows="false" ShadowResolution="High" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="1" Gobo="" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="0.982422 0.810855 0.579475 1" FlickerActive="false" FlickerOnMinLength="0" FlickerOnMaxLength="0" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0 0 0 1" FlickerOffRadius="0" FlickerFade="false" FlickerOnFadeMinLength="0" FlickerOnFadeMaxLength="0" FlickerOffFadeMinLength="0" FlickerOffFadeMaxLength="0" CastDiffuseLight="true" CastSpecularLight="false" Brightness="0.5" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="2" ConnectedLightMaskID="4294967295" />
+            <PointLight ID="52" Name="Light_Point_4" CreStamp="1625480590" ModStamp="1625480648" WorldPos="-0.0154908 0.0202825 0.15034" Rotation="0 4.71239 0" Scale="1 1 1" CastShadows="false" ShadowResolution="High" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="4" Gobo="" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="0.982422 0.810855 0.579475 1" FlickerActive="false" FlickerOnMinLength="0" FlickerOnMaxLength="0" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0 0 0 1" FlickerOffRadius="0" FlickerFade="false" FlickerOnFadeMinLength="0" FlickerOnFadeMaxLength="0" FlickerOffFadeMinLength="0" FlickerOffFadeMaxLength="0" CastDiffuseLight="true" CastSpecularLight="false" Brightness="0.75" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="2" ConnectedLightMaskID="4294967295" />
+            <PointLight ID="60" Name="Light_Flicker_1" CreStamp="1649698952" ModStamp="1664972846" WorldPos="-0.0267554 0.0113269 -0.0109333" Rotation="0 4.71239 0" Scale="1 1 1" CastShadows="false" ShadowResolution="" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="0.1" Gobo="" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="1 0.743805 0.429688 1" FlickerActive="true" FlickerOnMinLength="0.05" FlickerOnMaxLength="0.1" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0.513672 0.382348 0.220718 1" FlickerOffRadius="0.1" FlickerFade="true" FlickerOnFadeMinLength="0.05" FlickerOnFadeMaxLength="0.1" FlickerOffFadeMinLength="0.025" FlickerOffFadeMaxLength="0.05" CastDiffuseLight="true" CastSpecularLight="false" Brightness="2" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="2" ConnectedLightMaskID="4294967295" />
+            <Billboard ID="64" Name="billboard_spinning_element" CreStamp="1664889600" ModStamp="1664963796" WorldPos="0 0 0.00846563" Rotation="-0 3.14159 -0" Scale="1 1 1" BillboardType="FixedAxis" MaterialFile="D:/Work/bunker/redist/entities/bunker/gameplay/magnetlampe/spinning_element.mat" IsHalo="false" BillboardSize="0.07 0.07" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="1 1 1 1" Brightness="0.35" CulledByDistance="false" CulledByFog="true" ConnectLight="Light_Flicker_2" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <PointLight ID="65" Name="Light_Flicker_2" CreStamp="1664890214" ModStamp="1664960508" WorldPos="-0.00701032 -7.45058e-09 -0.0428392" Rotation="0 0 0" Scale="1 1 1" CastShadows="false" ShadowResolution="High" ShadowsAffectStatic="true" ShadowsAffectDynamic="true" Radius="0.01" Gobo="" GoboType="Diffuse" GoboAnimMode="None" GoboAnimFrameTime="1" GoboAnimStartTime="0" DiffuseColor="1 0.790436 0.507813 1" FlickerActive="true" FlickerOnMinLength="0.05" FlickerOnMaxLength="0.1" FlickerOnPS="" FlickerOnSound="" FlickerOffMinLength="0" FlickerOffMaxLength="0" FlickerOffPS="" FlickerOffSound="" FlickerOffColor="0 0 0 1" FlickerOffRadius="0" FlickerFade="true" FlickerOnFadeMinLength="0.05" FlickerOnFadeMaxLength="0.1" FlickerOffFadeMinLength="0.025" FlickerOffFadeMaxLength="0.05" CastDiffuseLight="true" CastSpecularLight="true" Brightness="1" Static="false" CulledByDistance="true" CulledByFog="true" FalloffPow="1" ConnectedLightMaskID="4294967295" />
+            <Billboard ID="66" Name="Billboard_1" CreStamp="1664890478" ModStamp="1664964732" WorldPos="0 0 0.00855014" Rotation="0 0 0" Scale="1 1 1" BillboardType="FixedAxis" MaterialFile="D:/Work/bunker/redist/billboards/halo/lampglow_generic.mat" IsHalo="false" BillboardSize="0.08 0.08" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="0.521484 0.413935 0.26889 1" Brightness="0.25" CulledByDistance="false" CulledByFog="true" ConnectLight="Light_Flicker_2" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <Billboard ID="67" Name="billboard_spinning_blur" CreStamp="1664891004" ModStamp="1664962486" WorldPos="0 0 0.00797447" Rotation="0 0 0" Scale="1 1 1" BillboardType="FixedAxis" MaterialFile="D:/Work/bunker/redist/entities/bunker/gameplay/magnetlampe/spinning_blur.mat" IsHalo="false" BillboardSize="0.06 0.06" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="1 1 1 1" Brightness="1" CulledByDistance="false" CulledByFog="true" ConnectLight="" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <Billboard ID="69" Name="billboard_beam_flicker" CreStamp="1664892085" ModStamp="1675851854" WorldPos="-0.00237637 0.0213158 0.16422" Rotation="-1.5708 -0 0" Scale="1 1 1" BillboardType="Axis" MaterialFile="D:/Work/bunker/redist/billboards/halo/lampglow_cone01_hard_color.mat" IsHalo="false" BillboardSize="0.2 0.3" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="1 0.77327 0.542969 0.193359" Brightness="0.01" CulledByDistance="false" CulledByFog="true" ConnectLight="" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <Billboard ID="71" Name="billboard_beam_med" CreStamp="1664892213" ModStamp="1675852238" WorldPos="0 0.0186175 0.263685" Rotation="-1.5708 -0 0" Scale="1 1 1" BillboardType="Axis" MaterialFile="D:/Work/bunker/redist/billboards/halo/lampglow_cone02.mat" IsHalo="false" BillboardSize="0.8 0.5" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="1 0.675293 0.375 1" Brightness="0.05" CulledByDistance="false" CulledByFog="true" ConnectLight="" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <Billboard ID="72" Name="billboard_beam_thin" CreStamp="1664892279" ModStamp="1675852224" WorldPos="0 0.0186175 0.211374" Rotation="-1.5708 -0 0" Scale="1 1 1" BillboardType="Axis" MaterialFile="D:/bunker/redist/billboards/halo/lampglow_cone01_hard_noise.mat" IsHalo="false" BillboardSize="0.3 0.4" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="1 0.662811 0.320312 1" Brightness="0.1" CulledByDistance="false" CulledByFog="true" ConnectLight="" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <Billboard ID="73" Name="billboard_beam_large" CreStamp="1664892367" ModStamp="1664892499" WorldPos="0 0.0186175 0.51266" Rotation="-1.5708 -0 0" Scale="1 1 1" BillboardType="Axis" MaterialFile="D:/Work/bunker/redist/billboards/halo/lampglow_cone02.mat" IsHalo="false" BillboardSize="1.5 1" HaloSourceSize="0.3 0.3 0.3" BillboardOffset="0" BillboardColor="1 0.85199 0.609375 1" Brightness="0.07" CulledByDistance="false" CulledByFog="true" ConnectLight="" Static="false" RangeMinStart="-1" RangeMinEnd="-1" RangeMaxStart="-1" RangeMaxEnd="-1" />
+            <ParticleSystem ID="76" Name="PS_4" CreStamp="1667985105" ModStamp="1675852559" WorldPos="0.000595354 0.0219609 0.51959" Rotation="1.5708 -0.677327 1.5708" Scale="1 1 1" File="D:/SVN Repositories/Bunker/redist/particles/dust/dust_magnetlampe.ps" Color="1 1 1 1" Brightness="0.25" FadeAtDistance="true" MinFadeDistanceStart="3" MaxFadeDistanceStart="100" MinFadeDistanceEnd="5" MaxFadeDistanceEnd="110" Static="false" CulledByDistance="true" CulledByFog="true" ConnectLight="SpotLight_1" />
+        </Entities>
+        <Mesh Filename="entities/bunker/gameplay/magnetlampe/magnetlampe.fbx">
+            <SubMesh ID="53" Name="tiling" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="2032" Material="" Static="true" />
+            <SubMesh ID="54" Name="m_magnetlampe" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="6916" Material="" Static="true" />
+        </Mesh>
+        <Bones>
+            <Bone ID="1" Name="j_root" />
+            <Bone ID="2" Name="j_r_strap_ring" />
+            <Bone ID="3" Name="j_l_strap_ring" />
+            <Bone ID="8" Name="j_string_end" />
+            <Bone ID="9" Name="j_string_ring" />
+            <Bone ID="42" Name="j_string_base" />
+            <Bone ID="43" Name="j_string_1" />
+            <Bone ID="44" Name="j_string_2" />
+            <Bone ID="45" Name="j_string_3" />
+            <Bone ID="55" Name="tiling" />
+            <Bone ID="57" Name="j_magnet">
+                <Children>
+                    <Child ID="64" />
+                    <Child ID="67" />
+                </Children>
+            </Bone>
+            <Bone ID="58" Name="j_cog_1" />
+            <Bone ID="59" Name="j_cog_2" />
+            <Bone ID="61" Name="Mesh" />
+            <Bone ID="62" Name="m_magnetlampe" />
+        </Bones>
+        <Shapes />
+        <Bodies />
+        <Joints />
+        <Animations>
+            <Animation Name="magnetlampe_equip" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_equip.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_idle" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_idle.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_unequip" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_unequip.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_start" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_start.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_end" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_end.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_pull_1" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_pull_1.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_pull_2" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_pull_2.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_pull_3" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_pull_3.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_gun_pull_1" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_gun_pull_1.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_gun_pull_2" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_gun_pull_2.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_gun_pull_3" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_gun_pull_3.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_gun_start" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_gun_start.fbx" Layer="Default" Speed="1" />
+            <Animation Name="magnetlampe_chargeup_gun_end" File="entities/bunker/gameplay/magnetlampe/animations/magnetlampe_chargeup_gun_end.fbx" Layer="Default" Speed="1" />
+        </Animations>
+        <ProcAnimations />
+    </ModelData>
+    <UserDefinedVariables EntityType="Prop_Pickup">
+        <Var ObjectId="4294967295" Name="Health" Value="1.0" />
+        <Var ObjectId="4294967295" Name="Toughness" Value="0" />
+        <Var ObjectId="4294967295" Name="MaxInteractDistance" Value="0" />
+        <Var ObjectId="4294967295" Name="EventTag" Value="" />
+        <Var ObjectId="4294967295" Name="ShowHints" Value="true" />
+        <Var ObjectId="4294967295" Name="LifeLength" Value="0" />
+        <Var ObjectId="4294967295" Name="DissolveDuringLifeDecrease" Value="true" />
+        <Var ObjectId="4294967295" Name="QuickSave" Value="false" />
+        <Var ObjectId="4294967295" Name="FullGameSave" Value="false" />
+        <Var ObjectId="4294967295" Name="AllowMapTransfer" Value="false" />
+        <Var ObjectId="4294967295" Name="BlocksLineOfSight" Value="MaterialBased" />
+        <Var ObjectId="4294967295" Name="MainPhysicsBody" Value="" />
+        <Var ObjectId="4294967295" Name="NoGravityWhenUnderwater" Value="false" />
+        <Var ObjectId="4294967295" Name="DisableFreezeAtStart" Value="false" />
+        <Var ObjectId="4294967295" Name="CustomScriptFile" Value="custom/props/Prop_DynamoLantern.hps" />
+        <Var ObjectId="4294967295" Name="CustomScriptClass" Value="cScrPropDynamoLantern" />
+        <Var ObjectId="4294967295" Name="ShowMesh" Value="true" />
+        <Var ObjectId="4294967295" Name="DissolveOnDestruction" Value="false" />
+        <Var ObjectId="4294967295" Name="DissolveTime" Value="1.0" />
+        <Var ObjectId="4294967295" Name="RandomizeAnimationStart" Value="true" />
+        <Var ObjectId="4294967295" Name="RootMotionBone" Value="" />
+        <Var ObjectId="4294967295" Name="EffectsOnSound" Value="" />
+        <Var ObjectId="4294967295" Name="EffectsOffSound" Value="" />
+        <Var ObjectId="4294967295" Name="EffectsOnTime" Value="0.2" />
+        <Var ObjectId="4294967295" Name="EffectsOffTime" Value="0.7" />
+        <Var ObjectId="4294967295" Name="StaticMoveCheckCollision" Value="false" />
+        <Var ObjectId="4294967295" Name="StaticMoveStartSound" Value="" />
+        <Var ObjectId="4294967295" Name="StaticMoveStopSound" Value="" />
+        <Var ObjectId="4294967295" Name="StaticMoveLoopSound" Value="" />
+        <Var ObjectId="4294967295" Name="StaticMoveLoopSoundFade" Value="true" />
+        <Var ObjectId="4294967295" Name="BreakActive" Value="false" />
+        <Var ObjectId="4294967295" Name="CustomBreakBehaviour" Value="false" />
+        <Var ObjectId="4294967295" Name="BreakOnlyOnMainBody" Value="false" />
+        <Var ObjectId="4294967295" Name="BreakDestroyJoints" Value="false" />
+        <Var ObjectId="4294967295" Name="BreakMinEnergy" Value="100" />
+        <Var ObjectId="4294967295" Name="BreakEntity" Value="" />
+        <Var ObjectId="4294967295" Name="BreakEntityAlignBody" Value="" />
+        <Var ObjectId="4294967295" Name="BreakSound" Value="" />
+        <Var ObjectId="4294967295" Name="BreakAIEventSoundRadius" Value="12" />
+        <Var ObjectId="4294967295" Name="BreakAIEventSoundPrio" Value="4" />
+        <Var ObjectId="4294967295" Name="BreakParticleSystem" Value="" />
+        <Var ObjectId="4294967295" Name="BreakImpulse" Value="4" />
+        <Var ObjectId="4294967295" Name="ItemType" Value="Magnetlampe" />
+        <Var ObjectId="4294967295" Name="ContentSubType" Value="" />
+        <Var ObjectId="4294967295" Name="ContentLevel" Value="-1" />
+        <Var ObjectId="4294967295" Name="ContentColor" Value="0 0 0 0" />
+        <Var ObjectId="4294967295" Name="OnlyNeedOne" Value="false" />
+        <Var ObjectId="4294967295" Name="PutAwayAfter" Value="true" />
+        <Var ObjectId="4294967295" Name="AnimationName" Value="magnetlampe" />
+        <Var ObjectId="4294967295" Name="PickupSound" Value="" />
+        <Var ObjectId="4294967295" Name="IsRatFood" Value="false" />
+        <Var ObjectId="4294967295" Name="AttractEnabled" Value="true" />
+        <Var ObjectId="4294967295" Name="AttractDistance" Value="5" />
+        <Var ObjectId="4294967295" Name="LifeTime" Value="-1" />
+        <Var ObjectId="4294967295" Name="FeedingSlotsCount" Value="2" />
+        <Var ObjectId="4294967295" Name="Priority" Value="0" />
+        <Var ObjectId="4294967295" Name="UseFullnessAnimation" Value="false" />
+    </UserDefinedVariables>
+</Entity>

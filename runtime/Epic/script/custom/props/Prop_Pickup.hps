@@ -1,0 +1,1540 @@
+#include "interfaces/Prop_Interface.hps"
+#include "base/Player_Types.hps"
+#include "helpers/helper_player.hps"
+#include "helpers/helper_modules.hps"
+#include "custom/helpers/helper_items.hps"
+#include "custom/components/ComponentInterfaces_Custom.hps"
+#include "custom/helpers/helper_modules_custom.hps"
+
+class cScrPropPickup : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRCarrierConstruction = false;
+    [nosave] bool mbBunkerVRCarrierShapesReady = false;
+    [nosave] bool mbBunkerVRCarrierActivated = false;
+    [nosave] bool mbBunkerVRCarrierAnimationNormalize = false;
+    [nosave] bool mbBunkerVRCarrierLayerNormalize = true;
+    [nosave] uint64 mlBunkerVRCarrierConstructionEpoch = 0;
+    [nosave] uint mlBunkerVRCarrierKind = 2;
+    bool mbBunkerVRCarrierCommitted = false;
+    bool mbBunkerVRWeaponStateOwned = false;
+    [nosave] uint64 mlBunkerVRCarrierRestoreAttempt = 0;
+
+    void BunkerVRUsePhysicalCarrierBounds()
+    {
+        if(mlBunkerVRCarrierKind>1)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null || !mesh.GetSkeletonPhysicsActive())return;
+        cBoneState@ frame=mesh.GetBoneStateFromName(mlBunkerVRCarrierKind==1?"j_trench_shotgun":"j_revolver");
+        if(frame is null)return;
+        // Bunker 14032d040: custom bone transforms select live skeleton/body
+        // bounds instead of cached flat-animation bounds. Identity preserves
+        // the physics-driven bone pose; native culling owns further updates.
+        frame.SetPreTransform(cMatrixf_Identity);
+        frame.SetUsePreTransform(true);
+    }
+
+    // A dropped carrier keeps its culling bounds and render registration on the
+    // moving gun (VR_RefreshMeshBounds; user report 2026-11-10). Only while the
+    // frame body moves, then five more updates; a resting gun costs nothing.
+    [nosave] cVector3f mvBunkerVRBoundsPos=cVector3f(0),mvBunkerVRBoundsAxis=cVector3f(0);
+    [nosave] int mlBunkerVRBoundsSettle=99;
+    [nosave] uint mlBunkerVRBoundsRefreshes=0;
+    void BunkerVRRefreshCarrierBounds()
+    {
+        if(mlBunkerVRCarrierKind>1 || !mbBunkerVRCarrierActivated)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        iPhysicsBody@ frame=mBaseObj.GetBodyFromName("VR_Frame");
+        if(mesh is null || frame is null || !mesh.GetSkeletonPhysicsActive())return;
+        cMatrixf m=frame.GetWorldMatrix();
+        cVector3f at=m.GetTranslation(),axis=cMath_MatrixMul3x3(m,cVector3f(1,0,0));
+        if((at-mvBunkerVRBoundsPos).SqrLength()>.000001f || (axis-mvBunkerVRBoundsAxis).SqrLength()>.000001f)
+            mlBunkerVRBoundsSettle=0;
+        else if(mlBunkerVRBoundsSettle>=5)return;
+        else ++mlBunkerVRBoundsSettle;
+        mvBunkerVRBoundsPos=at;mvBunkerVRBoundsAxis=axis;
+        if(cLux_VR_RefreshMeshBounds(cLux_VR_GetEpoch(),mesh))++mlBunkerVRBoundsRefreshes;
+    }
+    void _Global_BunkerVRCarrierBoundsProbe()
+    {
+        // Read-only troubleshooting: refresh count and the live bounds centre.
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        iPhysicsBody@ frame=mBaseObj.GetBodyFromName("VR_Frame");
+        cScript_SetGlobalReturnInt(int(mlBunkerVRBoundsRefreshes));
+        cScript_SetGlobalArgVector3f(0,mesh is null?cVector3f(0):mesh.GetBoundingVolume().GetWorldCenter());
+        cScript_SetGlobalArgVector3f(1,frame is null?cVector3f(0):frame.GetWorldPosition());
+    }
+    bool BunkerVRCarrierOwnsWeaponState()
+    {
+        // The saved actor fields are authoritative before reconstruction's
+        // first update too. Activated is transient and false during loading.
+        return mbBunkerVRCarrierCommitted && mbBunkerVRWeaponStateOwned &&
+            (mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent" ||
+             mBaseObj.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent");
+    }
+
+    void BunkerVRRestoreCarrier()
+    {
+        if(!mbBunkerVRCarrierConstruction)return;
+        cLuxMap@ map=mBaseObj.GetMap();uint64 epoch=cLux_VR_GetEpoch();
+        if(map is null || epoch==0)return;
+        uint64 restored=cLux_VR_WeaponRestorePending(epoch,map.GetPhysicsWorld(),mBaseObj);
+        if(restored==0 || restored==mlBunkerVRCarrierRestoreAttempt)return;
+        mlBunkerVRCarrierRestoreAttempt=restored;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        // Only completed, saved world actors use this route. A saved bool is
+        // not authority: the native post-child restoration receipt is required.
+        bool valid=mbBunkerVRCarrierCommitted && mBaseObj.GetScriptableIsSaved() &&
+            !mBaseObj.IsInteractedWith() && BunkerVRCarrierBoneBindings(mesh);
+        array<tString> names=BunkerVRCarrierBodyNames();
+        array<tString> bones=BunkerVRCarrierBoneNames();
+        for(uint i=0;valid && i<names.length();++i)
+        {
+            iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+            valid=body !is null && body.IsActive() && body.GetCollide() && body.GetGravity() &&
+                body.GetScriptableIsSaved();
+        }
+        mBaseObj.SetInteractionDisabled(true);
+        if(mesh !is null)mesh.SetVisible(false);
+        if(valid)
+        {
+            // No native step or authored callback occurs between deactivation,
+            // atomic shape reconstruction and reactivation. SetActive does not
+            // reset velocity; SetSkeletonPhysicsActive(false) would, and is
+            // intentionally never used on a restored carrier.
+            for(uint i=0;i<names.length();++i)mBaseObj.GetBodyFromName(names[i]).SetActive(false);
+            valid=cLux_VR_RestoreWeaponCarrierShapes(epoch,map.GetPhysicsWorld(),mBaseObj);
+        }
+        if(valid)
+        {
+            for(uint i=0;i<bones.length();++i)
+            {
+                cBoneState@ bone=mesh.GetBoneStateFromName(bones[i]);
+                bone.SetUsePreTransform(false);bone.SetActive(false);
+            }
+            mesh.SetNormalizeAnimationWeights(false);
+            if(!mesh.GetSkeletonPhysicsActive())mesh.SetSkeletonPhysicsActive(true);
+            BunkerVRUsePhysicalCarrierBounds();
+            for(uint i=0;i<names.length();++i)mBaseObj.GetBodyFromName(names[i]).SetActive(true);
+            valid=BunkerVRInspectCarrier(epoch,true);
+        }
+        mbBunkerVRCarrierShapesReady=valid;mbBunkerVRCarrierActivated=valid;
+        mlBunkerVRCarrierConstructionEpoch=valid?epoch:0;
+        if(!valid)
+        {
+            for(uint i=0;i<names.length();++i)
+            {
+                iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+                if(body !is null){body.SetActive(false);body.SetCollide(false);body.SetGravity(false);}
+            }
+            LogNewLine("BUNKER_VR_WEAPON_RESTORE rejected "+mBaseObj.GetName());
+            return;
+        }
+        mesh.SetVisible(true);mBaseObj.SetInteractionDisabled(false);
+        mBaseObj.SetScriptCollisionCallbackActive(true);
+        LogNewLine("BUNKER_VR_WEAPON_RESTORE completed "+mBaseObj.GetName());
+    }
+
+    array<tString> BunkerVRCarrierBodyNames()
+    {
+        array<tString> names={"VR_Hammer","VR_Release","VR_Frame","VR_Ring","VR_Trigger","VR_Cylinder"};
+        if(mlBunkerVRCarrierKind==1)
+        {
+            array<tString> shotgun={"VR_ChamberBox","VR_ShellGuard","VR_Hammer","VR_Pump",
+                "VR_PumpChamber","VR_FrontRing","VR_StockRing","VR_Frame","VR_Trigger"};
+            return shotgun;
+        }
+        return names;
+    }
+    array<tString> BunkerVRCarrierBoneNames()
+    {
+        array<tString> names={"j_hammer","j_release","j_revolver","j_ring","j_trigger","j_cylinder"};
+        if(mlBunkerVRCarrierKind==1)
+        {
+            array<tString> shotgun={"j_chamber_box","j_chamber_shell_guard","j_hammer","j_pump",
+                "j_pump_chamber","j_ring_front","j_ring_stock","j_trench_shotgun","j_trigger"};
+            return shotgun;
+        }
+        return names;
+    }
+    bool BunkerVRInspectCarrier(uint64 epoch,bool active)
+    {
+        if(mlBunkerVRCarrierKind==0)return cLux_VR_InspectRevolverCarrier(epoch,mBaseObj.GetID(),active);
+        if(mlBunkerVRCarrierKind==1)return cLux_VR_InspectShotgunCarrier(epoch,mBaseObj.GetID(),active);
+        return false;
+    }
+
+    void BunkerVRStageCarrierConstruction()
+    {
+        mlBunkerVRCarrierKind=2;
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent")mlBunkerVRCarrierKind=0;
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent")mlBunkerVRCarrierKind=1;
+        mbBunkerVRCarrierConstruction=mlBunkerVRCarrierKind<2;
+        mbBunkerVRCarrierShapesReady = false;
+        mbBunkerVRCarrierActivated = false;
+        mlBunkerVRCarrierConstructionEpoch = 0;
+        if(!mbBunkerVRCarrierConstruction)return;
+        // Setup precedes native map registration. Do not attempt owner lookup
+        // here or interpret construction as pickup permission. The dispatcher
+        // prepares it after registration, before native inventory acceptance.
+        mBaseObj.SetInteractionDisabled(true);
+        if(mBaseObj.GetMeshEntity() !is null)mBaseObj.GetMeshEntity().SetVisible(false);
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        array<tString> physicalBones=BunkerVRCarrierBoneNames();
+        for(uint i=0;mesh !is null && i<physicalBones.length();++i)
+        {
+            cBoneState@ bone=mesh.GetBoneStateFromName(physicalBones[i]);
+            if(bone !is null)bone.SetUsePreTransform(false);
+        }
+        for(int i=0;i<mBaseObj.GetBodyNum();++i)
+        {
+            iPhysicsBody@ body=mBaseObj.GetBody(i);
+            if(body !is null)body.SetActive(false);
+        }
+    }
+
+    void _Global_BunkerVRPrepareCarrierShapes()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!mbBunkerVRCarrierConstruction)return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(mbBunkerVRCarrierShapesReady)
+        {
+            cScript_SetGlobalReturnBool(!mbBunkerVRCarrierActivated && epoch!=0 &&
+                epoch==mlBunkerVRCarrierConstructionEpoch &&
+                BunkerVRInspectCarrier(epoch,false));
+            return;
+        }
+        cLuxMap@ map=mBaseObj.GetMap();
+        if(epoch==0 || map is null)return;
+        // Native stage validates all six exact named bodies and restores the
+        // entire original shape set if any assignment fails. No activation,
+        // sound, native pickup callback, hand acquisition or item debit here.
+        if(mlBunkerVRCarrierKind==0)mbBunkerVRCarrierShapesReady=cLux_VR_ConfigureRevolverCarrierShapes(
+            epoch,map.GetPhysicsWorld(),mBaseObj);
+        if(mlBunkerVRCarrierKind==1)mbBunkerVRCarrierShapesReady=cLux_VR_ConfigureShotgunCarrierShapes(
+            epoch,map.GetPhysicsWorld(),mBaseObj);
+        if(mbBunkerVRCarrierShapesReady)mlBunkerVRCarrierConstructionEpoch=epoch;
+        cScript_SetGlobalReturnBool(mbBunkerVRCarrierShapesReady);
+    }
+
+    bool BunkerVRCarrierBoneBindings(cMeshEntity@ mesh)
+    {
+        if(mesh is null)return false;
+        array<tString> names=BunkerVRCarrierBodyNames();
+        array<tString> bones=BunkerVRCarrierBoneNames();
+        for(uint i=0;i<names.length();++i)
+        {
+            iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+            cBoneState@ bone=mesh.GetBoneStateFromName(bones[i]);
+            if(body is null || bone is null || bone.GetBody() is null ||
+               bone.GetBody().GetID()!=body.GetID())return false;
+        }
+        return true;
+    }
+
+    void _Global_BunkerVRActivateCarrier()
+    {
+        cScript_SetGlobalReturnBool(false);
+        uint64 epoch=cLux_VR_GetEpoch();
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        // Fresh staged construction only. This is not a save/load shortcut,
+        // native pickup authorization, or grant of ownership to either hand.
+        if(!mbBunkerVRCarrierConstruction || !mbBunkerVRCarrierShapesReady ||
+           mbBunkerVRCarrierActivated || epoch==0 || epoch!=mlBunkerVRCarrierConstructionEpoch ||
+           !cLux_VR_InteractionEnabled() || !BunkerVRCarrierBoneBindings(mesh) ||
+           mesh.GetSkeletonPhysicsActive() ||
+           !BunkerVRInspectCarrier(epoch,false))return;
+        array<tString> names=BunkerVRCarrierBodyNames();
+        array<tString> bones=BunkerVRCarrierBoneNames();
+        array<bool> previousActive;previousActive.resize(names.length());
+        bool previousNormalize=mesh.GetNormalizeAnimationWeights();
+        mbBunkerVRCarrierAnimationNormalize=previousNormalize;
+        mbBunkerVRCarrierLayerNormalize=mesh.GetNormalizeAnimationLayers();
+        for(uint i=0;i<names.length();++i)
+        {
+            iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+            cBoneState@ bone=mesh.GetBoneStateFromName(bones[i]);
+            previousActive[i]=bone.IsActive();
+            // Bone activation gates animation-track writes (+30), not its
+            // linked body's simulation. Native body-to-bone update writes
+            // these nodes regardless of this flag. Keep events/clocks alive.
+            bone.SetActive(false);
+            body.SetGravity(true);
+            body.SetCollide(true);
+        }
+        // Native skeleton update reads body transforms. Never align the
+        // bodies back to animated bones here or during held simulation.
+        // Native normalization includes active animation weights in the
+        // skeleton weight sum even for masked bones. Disable it on this exact
+        // physical mesh so old animation matrices cannot dilute body poses.
+        mesh.SetNormalizeAnimationWeights(false);
+        mesh.SetSkeletonPhysicsActive(true);
+        if(!BunkerVRInspectCarrier(epoch,true))
+        {
+            // No simulation or native callback runs between these setters.
+            // Failure remains hidden, unowned, and ineligible for interaction.
+            mesh.SetSkeletonPhysicsActive(false);
+            mesh.SetNormalizeAnimationWeights(previousNormalize);
+            for(uint i=0;i<names.length();++i)
+            {
+                iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+                body.SetActive(false);body.SetCollide(false);body.SetGravity(false);
+                mesh.GetBoneStateFromName(bones[i]).SetActive(previousActive[i]);
+            }
+            return;
+        }
+        mbBunkerVRCarrierActivated=true;
+        mbBunkerVRCarrierCommitted=true;
+        BunkerVRUsePhysicalCarrierBounds();
+        mBaseObj.SetScriptCollisionCallbackActive(true);
+        // Parent saving is disabled while equipped. When its native drop
+        // enables saving, include every named physics child, not only the
+        // parent's script values or the original allocation scaffolds.
+        for(uint i=0;i<names.length();++i)mBaseObj.GetBodyFromName(names[i]).SetScriptableIsSaved(true);
+        // Visibility and interaction remain disabled until the caller has
+        // completed native entitlement and the initiating-hand transaction.
+        cScript_SetGlobalReturnBool(true);
+    }
+
+    [nosave] bool mbBunkerVRSoldierContact=false;
+    [nosave] bool mbBunkerVRSoldierContactReady=false;
+    [nosave] uint64 mlBunkerVRSoldierContactAttempt=0;
+    [nosave] uint64 mlBunkerVRSoldierContactRestore=0;
+
+    void OnAttachmentUpdate(const cMatrixf &in a_mtxTransformAdd)
+    {
+        if(!mbBunkerVRSoldierContact)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null || mesh.GetSkeletonPhysicsActive())return;
+        // Native attachment has already resolved its snap/offset policy and
+        // moved the prop. Its reported parent delta is NOT necessarily the
+        // child's applied delta (snap mode uses an absolute target instead).
+        // Mirror the accepted entity transform, as the bodyless source did.
+        mesh.SetMatrix(mBaseObj.GetMatrix());
+    }
+
+    void BunkerVRStageSoldierContact()
+    {
+        mbBunkerVRSoldierContact=mBaseObj.GetFileName()==
+            "entities/bunker/gameplay/revolver/revolver_pickup_soldiers_hand.ent";
+        if(!mbBunkerVRSoldierContact)return;
+        // The native prop owns these bodies and their teardown. No custom
+        // proxy or cached engine pointer survives an update or a world load.
+        BunkerVRSoldierContactActive(false);
+        iPhysicsBody@ frame=mBaseObj.GetBodyFromName("VR_Frame");
+        if(frame is null)return;
+        // SetupAfterLoad: all six reviewed scaffolds have identity authored
+        // transforms. The loader places their bodies, leaving the skeletal
+        // mesh at identity. Preserve that creation transform before switching
+        // to animation ownership. Native socket attachment happens afterward.
+        cMatrixf creation=frame.GetLocalMatrix();
+        if(BunkerVRSoldierAnimationMode651())
+        {
+            mBaseObj.SetMatrix(creation); // Native prop transform invalidation.
+            mBaseObj.GetMeshEntity().SetMatrix(creation);
+        }
+    }
+
+    bool BunkerVRSoldierAnimationMode651()
+    {
+        if(!mbBunkerVRSoldierContact)return false;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(!BunkerVRCarrierBoneBindings(mesh) || mBaseObj.GetBodyNum()!=6)return false;
+        array<tString> names=BunkerVRCarrierBodyNames();
+        for(uint i=0;i<names.length();++i)
+        {
+            iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+            if(body is null || body.GetMass()!=0.f || body.GetGravity())return false;
+        }
+        // Adding bone-bound bodies selects native skeleton physics on load.
+        // This originally bodyless source follows the soldier's animated
+        // socket. Only its static contact scaffolds may have velocity reset.
+        if(mesh.GetSkeletonPhysicsActive())mesh.SetSkeletonPhysicsActive(false);
+        return !mesh.GetSkeletonPhysicsActive();
+    }
+
+    void BunkerVRSoldierContactActive(bool active)
+    {
+        array<tString> names=BunkerVRCarrierBodyNames();
+        for(uint i=0;i<names.length();++i)
+        {
+            iPhysicsBody@ body=mBaseObj.GetBodyFromName(names[i]);
+            if(body is null)continue;
+            body.SetCollide(active);body.SetActive(active);
+        }
+    }
+
+    void BunkerVRUpdateSoldierContact()
+    {
+        if(!mbBunkerVRSoldierContact)return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(epoch==0 || !cLux_VR_GunIndexRequired(epoch,0))
+        {BunkerVRSoldierContactActive(false);return;}
+        cLuxMap@ map=mBaseObj.GetMap();cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(map is null || mesh is null)
+        {BunkerVRSoldierContactActive(false);return;}
+        uint64 restored=cLux_VR_WeaponRestorePending(epoch,map.GetPhysicsWorld(),mBaseObj);
+        if((!mbBunkerVRSoldierContactReady || (restored!=0 && restored!=mlBunkerVRSoldierContactRestore)) &&
+           !BunkerVRSoldierAnimationMode651())
+        {BunkerVRSoldierContactActive(false);return;}
+        if(mesh.GetSkeletonPhysicsActive())
+        {BunkerVRSoldierContactActive(false);return;}
+        if(restored!=0)
+        {
+            // Same-world loads can replace child shapes without recreating
+            // this script. A pre-load ready flag cannot certify those bodies.
+            BunkerVRSoldierContactActive(false);
+            mbBunkerVRSoldierContactReady=false;
+            if(restored==mlBunkerVRSoldierContactRestore)return;
+            mlBunkerVRSoldierContactRestore=restored;
+            if(!BunkerVRCarrierBoneBindings(mesh) ||
+               !cLux_VR_RestoreWeaponCarrierShapes(epoch,map.GetPhysicsWorld(),mBaseObj))
+            {LogNewLine("BUNKER_VR_SOLDIER_GUN contact_restore_failed "+mBaseObj.GetName());return;}
+            mbBunkerVRSoldierContactReady=true;
+        }
+        if(!mbBunkerVRSoldierContactReady)
+        {
+            if(mlBunkerVRSoldierContactAttempt==epoch)return;
+            mlBunkerVRSoldierContactAttempt=epoch;
+            BunkerVRSoldierContactActive(false);
+            if(!BunkerVRCarrierBoneBindings(mesh) ||
+               !cLux_VR_ConfigureSoldierGunShapes(epoch,map.GetPhysicsWorld(),mBaseObj))
+            {LogNewLine("BUNKER_VR_SOLDIER_GUN contact_construction_failed "+mBaseObj.GetName());return;}
+            mbBunkerVRSoldierContactReady=true;
+        }
+        // This native operation uses each live bone and its authored body
+        // offset. It neither starts ragdoll physics nor changes story permission.
+        mesh.AlignBodiesToSkeleton(false);
+        BunkerVRSoldierContactActive(true);
+    }
+
+    [nosave] array<tID> mvBunkerVRImpactBody;
+    [nosave] array<tID> mvBunkerVRImpactOther;
+    [nosave] array<float> mvBunkerVRImpactSpeed;
+    [nosave] uint64 mlBunkerVRImpactEpoch=0;
+    [nosave] float mfBunkerVRImpactDelay=0.f;
+
+    void BunkerVRRecordGunImpact(iPhysicsBody@ body,iPhysicsBody@ other,
+        const cPhysicsContactData &in contact)
+    {
+        if(!mbBunkerVRCarrierCommitted || !mbBunkerVRCarrierActivated ||
+           mlBunkerVRCarrierKind>1 || body is null || other is null ||
+           !(contact.mfMaxContactNormalSpeed>=.15f && contact.mfMaxContactNormalSpeed<100.f))return;
+        uint64 epoch=cLux_VR_GetEpoch();if(epoch==0)return;
+        if(epoch!=mlBunkerVRImpactEpoch)
+        {
+            mvBunkerVRImpactBody.resize(0);mvBunkerVRImpactOther.resize(0);mvBunkerVRImpactSpeed.resize(0);
+            mlBunkerVRImpactEpoch=epoch;mfBunkerVRImpactDelay=0.f;
+        }
+        tID first=body.GetID(),second=other.GetID();
+        for(uint i=0;i<mvBunkerVRImpactBody.length();++i)
+            if(mvBunkerVRImpactBody[i]==first && mvBunkerVRImpactOther[i]==second)
+            {mvBunkerVRImpactSpeed[i]=cMath_Max(mvBunkerVRImpactSpeed[i],contact.mfMaxContactNormalSpeed);return;}
+        if(mvBunkerVRImpactBody.length()>=8)return;
+        mvBunkerVRImpactBody.push_back(first);mvBunkerVRImpactOther.push_back(second);
+        mvBunkerVRImpactSpeed.push_back(contact.mfMaxContactNormalSpeed);
+    }
+
+    void BunkerVRUpdateGunImpact(float dt)
+    {
+        if(dt>=0.f && dt<=1.f)mfBunkerVRImpactDelay=cMath_Max(0.f,mfBunkerVRImpactDelay-dt);
+        uint64 epoch=cLux_VR_GetEpoch();int selected=-1;float speed=0.f;
+        if(epoch==mlBunkerVRImpactEpoch && mbBunkerVRCarrierActivated &&
+           mfBunkerVRImpactDelay==0.f && !cLux_GetGamePaused())
+            for(uint i=0;i<mvBunkerVRImpactBody.length();++i)
+                if(mvBunkerVRImpactSpeed[i]>speed && cLux_VR_WeaponImpactPair(epoch,mBaseObj.GetID(),
+                    mvBunkerVRImpactBody[i],mvBunkerVRImpactOther[i],mlBunkerVRCarrierKind))
+                {selected=int(i);speed=mvBunkerVRImpactSpeed[i];}
+        tID target=selected>=0?mvBunkerVRImpactOther[uint(selected)]:tID_Invalid;
+        // Clear before audio callbacks; no copied contact survives this update.
+        mvBunkerVRImpactBody.resize(0);mvBunkerVRImpactOther.resize(0);mvBunkerVRImpactSpeed.resize(0);
+        if(selected<0)return;
+        iPhysicsBody@ body=cLux_ID_Body(target);if(body is null)return;
+        tString material=body.GetMaterial() is null?"":body.GetMaterial().GetName();
+        @body=null;
+        tString suffix="impact_stone";
+        if(cString_GetFirstStringPos(material,"wood")>=0)suffix="impact_wood";
+        else if(cString_GetFirstStringPos(material,"metal")>=0)suffix="impact_metal";
+        else if(cString_GetFirstStringPos(material,"flesh")>=0)suffix="impact_flesh";
+        tString event=(mlBunkerVRCarrierKind==0?"weapons/revolver/impact/":"weapons/shotgun/impact/")+suffix;
+        mfBunkerVRImpactDelay=.12f;
+        // These native simple events have no speed parameter. Native AI's
+        // impact rules require speed>=.5; do not assign the contact speed to
+        // the sound or call the bullet/damage/AI pathways for a VR-only bump.
+        cSoundEntity@ sound=mBaseObj.PlaySound("BunkerVR_QuietGunContact",event,true,true);
+        if(sound !is null)sound.FadeVolumeMul(.12f,0.f);
+    }
+
+#endif
+#if BUNKER_VR
+    // Pickup lifecycle covers the two exact generated live-ammunition paths.
+    // Spent rigid cases configure synchronously in their ejection transaction.
+    // Native pickup permissions/callbacks remain authoritative. These two
+    // generated assets represent one already-owned round, not randomized loot.
+    [nosave] bool mbBunkerVRRoundShapeCandidate=false;
+    [nosave] bool mbBunkerVRRoundShapeReady=false;
+    [nosave] bool mbBunkerVRRoundResourceReady=false;
+    [nosave] uint mlBunkerVRRoundShapeAttempts=0;
+    [nosave] bool mbBunkerVRPendingRound=false;
+    [nosave] uint64 mlBunkerVRPendingRoundEpoch=0;
+    [nosave] bool mbBunkerVRRoundLandingArmed=true;
+    bool BunkerVRSingleRoundSource()
+    {
+        tString file=mBaseObj.GetFileName();
+        return (file=="entities/bunker_vr/ammunition/revolver_live.ent" && msType=="Ammunition") ||
+            (file=="entities/bunker_vr/ammunition/shotgun_live.ent" && msType=="ShotgunAmmunition");
+    }
+    void BunkerVRInitRoundShape()
+    {
+        mbBunkerVRRoundShapeReady=false;
+        mbBunkerVRRoundResourceReady=false;
+        mlBunkerVRRoundShapeAttempts=0;
+        bool single=BunkerVRSingleRoundSource();
+        mbBunkerVRPendingRound=false;
+        mlBunkerVRPendingRoundEpoch=0;
+        if(single)
+        {
+            // SetupAfterLoad has parsed native resource and instance values.
+            // Resource ExcludeFromRandomization alone is not read natively.
+            mlItemContentLevel=1;
+            mBaseObj.SetVarInt("Item_Content_Level",1);
+            mbExcludeFromRandomization=true;
+            cLuxMap@ sourceMap=mBaseObj.GetMap();
+            uint64 epoch=cLux_VR_GetEpoch();
+            mbBunkerVRPendingRound=sourceMap !is null && cLux_VR_RoundConstructionPending(
+                epoch,sourceMap.GetPhysicsWorld(),mBaseObj.GetName(),mBaseObj.GetFileName());
+            if(mbBunkerVRPendingRound)
+            {
+                // This callback precedes native map registration. The native
+                // source construction fence remains active across its nested
+                // script execution, even if tracking expires during loading.
+                mlBunkerVRPendingRoundEpoch=epoch;
+                mBaseObj.SetScriptableIsSaved(false);
+                mBaseObj.SetInteractionDisabled(true);
+                iPhysicsBody@ pendingBody=mBaseObj.GetMainBody();
+                if(pendingBody !is null)
+                {
+                    pendingBody.SetScriptableIsSaved(false);
+                    if(cLux_VR_RoundEjectionConstructionPending(epoch,sourceMap.GetPhysicsWorld(),
+                        mBaseObj.GetName(),mBaseObj.GetFileName()))
+                    {
+                        pendingBody.SetCollide(false);pendingBody.SetCollideCharacter(false);pendingBody.SetGravity(false);
+                        if(mBaseObj.GetMeshEntity() !is null)mBaseObj.GetMeshEntity().SetVisible(false);
+                    }
+                }
+            }
+        }
+        mbBunkerVRRoundShapeCandidate=single && cLux_VR_RoundPhysicsAvailable();
+        mbBunkerVRRoundLandingArmed=true;
+        if(single)mBaseObj.SetScriptCollisionCallbackActive(true);
+        BunkerVRUpdateRoundShape();
+    }
+    void BunkerVRUpdateRoundLanding()
+    {
+        // One landing per pickup/drop cycle, rather than one per bounce or
+        // physics step. Holding a round arms its next release without playing
+        // impact audio against the hand, weapon or loading port.
+        if(BunkerVRSingleRoundSource() && mBaseObj.IsInteractedWith())
+            mbBunkerVRRoundLandingArmed=true;
+    }
+    void BunkerVRRoundLanding(const cPhysicsContactData &in contact)
+    {
+        if(!BunkerVRSingleRoundSource() || mbBunkerVRPendingRound ||
+           !mbBunkerVRRoundLandingArmed || mBaseObj.IsInteractedWith() ||
+           contact.mfMaxContactNormalSpeed<.05f)return;
+        mbBunkerVRRoundLandingArmed=false;
+        // User decision: live rounds share the quiet native shell landing
+        // event of their weapon family, without an extra Beast/AI broadcast.
+        // Generated bodies keep native surface effects disabled. These two
+        // event paths have no rule in ai_reaction_sounds.dat (audio audit).
+        tString event=msType=="Ammunition"?"weapons/revolver/empty_shells":"weapons/shotgun/empty_shells";
+        cSoundEntity@ sound=mBaseObj.PlaySound("BunkerVR_RoundLanding",event,true,true);
+        if(cLux_VR_PhysicalRoundSourceProbe())
+            LogNewLine("BUNKER_VR_LIVE_ROUND_LANDING "+mBaseObj.GetName()+" EVENT "+event+" CREATED "+(sound !is null));
+    }
+    bool BunkerVRUpdatePendingRound()
+    {
+        if(!mbBunkerVRPendingRound)return true;
+        if(mlBunkerVRPendingRoundEpoch!=cLux_VR_GetEpoch())return false;
+        cLuxProp@ current=cLux_ID_Prop(mBaseObj.GetID());
+        if(current is null || current !is mBaseObj)return false;
+        iPhysicsBody@ body=current.GetMainBody();
+        if(body is null)return false;
+        if(current.GetScriptableIsSaved() && body.GetScriptableIsSaved())
+        {
+            // The source owner sets these only after native physical handoff
+            // and exact inventory debit. A saved canonical actor loads through
+            // the ordinary path; the pending flag itself is never serialized.
+            mbBunkerVRPendingRound=false;
+            mlBunkerVRPendingRoundEpoch=0;
+            return true;
+        }
+        if(cLux_VR_PendingRoundSourceActor(mlBunkerVRPendingRoundEpoch,current.GetID(),body.GetID()))return true;
+        cLuxMap@ map=current.GetMap();
+        if(map !is null)map.DestroyEntity(current);
+        return false; // Native deferred destruction owns further cleanup.
+    }
+    void BunkerVRUpdateRoundShape()
+    {
+        // R88i (audit): the attempt budget is 3 s at either physics rate (180 updates were 1.5 s at 120 Hz).
+        int attemptBudget=cMath_Max(180,int(3.f/cEngine_GetStepSize()+.5f));
+        if(!mbBunkerVRRoundShapeCandidate || mbBunkerVRRoundShapeReady ||
+           mlBunkerVRRoundShapeAttempts>=attemptBudget)return;
+        if(!BunkerVRSingleRoundSource())return;
+        ++mlBunkerVRRoundShapeAttempts;
+        cLuxMap@ map=mBaseObj.GetMap();
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        uint64 epoch=cLux_VR_GetEpoch();
+        tID ownerID=mBaseObj.GetID(),bodyID=body is null?tID_Invalid:body.GetID();
+        int result=body is null || map is null?-1:cLux_VR_ConfigureRoundShape(
+            epoch,map.GetPhysicsWorld(),body,mBaseObj);
+        // Shape replacement must not turn borrowed pre-call references into
+        // permission to enroll an unrelated body after a world/owner change.
+        @body=null;@map=null;
+        if(epoch!=cLux_VR_GetEpoch())return;
+        cLuxProp@ current=cLux_ID_Prop(ownerID);
+        if(current is null || current !is mBaseObj)return;
+        // The factory validates the currently constructing native map, also
+        // before presentation handoff. A gameplay-hand readiness predicate
+        // would reject valid load-time construction and background execution.
+        @map=current.GetMap();
+        if(map is null)return;
+        @body=current.GetMainBody();
+        if(result==7)
+        {
+            if(body is null || body.GetID()!=bodyID)return;
+            // Entity saving does not enroll its physics body. Preserve body
+            // motion/state through native serialization after fresh ownership
+            // and the authored collider have both been established.
+            if(!mbBunkerVRPendingRound)body.SetScriptableIsSaved(true);
+            mbBunkerVRRoundShapeReady=true;
+            if(cLux_VR_NativeRoundSaveProbe())
+                LogNewLine("BUNKER_VR_ROUND_AUTO_REBUILD epoch="+cLux_VR_GetEpoch()+" result="+result);
+        }
+        if(!mbBunkerVRRoundShapeReady && mlBunkerVRRoundShapeAttempts==attemptBudget)
+            cLux_AddDebugMessage("Bunker VR round collision initialization rejected: "+result);
+    }
+    // Read-only transient observation, never saved as an entity variable.
+    void _Global_BVRRoundShapeReady(){cScript_SetGlobalReturnBool(mbBunkerVRRoundShapeReady);}
+    void _Global_BVRRoundResourceReady(){cScript_SetGlobalReturnBool(mbBunkerVRRoundResourceReady);}
+    void BunkerVRUpdateRoundResource()
+    {
+        mbBunkerVRRoundResourceReady=false;
+        if(!BunkerVRSingleRoundSource() || !mbBunkerVRRoundShapeReady || mbBunkerVRPendingRound)return;
+        cLuxMap@ map=mBaseObj.GetMap();
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        if(map is null || body is null)return;
+        tID ownerID=mBaseObj.GetID(),bodyID=body.GetID();
+        mbBunkerVRRoundResourceReady=cLux_VR_RefreshRoundResource(cLux_VR_GetEpoch(),
+            map.GetPhysicsWorld(),body,mBaseObj,ownerID,bodyID);
+    }
+    void _Global_BunkerVRAllowsPhysicalGrab()
+    {
+        BunkerVRUpdateRoundResource();
+        bool uniqueAllowed=!mbOnlyNeedOne || (!ItemType_IsInInventory(msType) &&
+            !ItemType_IsInInventory(msType,eInventoryInstance_Auxiliary));
+        cScript_SetGlobalReturnBool(BunkerVRSingleRoundSource() && mbBunkerVRRoundShapeReady &&
+            !mbBunkerVRPendingRound && mbBunkerVRRoundResourceReady && mbCanBePickedUp && uniqueAllowed);
+    }
+
+#endif
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRHealthLidVisual=false;
+    [nosave] cMatrixf mBunkerVRLidLocal=cMatrixf_Identity;[nosave] bool mbBunkerVRLidLocal=false;
+    bool BunkerVRIsHeldBandage()
+    {
+        return Item_GetHeldType(eItemHandlerHand_Right)=="Bandage" &&
+            Item_GetHeldEntity(eItemHandlerHand_Right)==mBaseObj.GetName();
+    }
+    void BunkerVRUpdateHealthLidVisualOwner()
+    {
+        // The native cutscene tin has an empty authored ItemType. ItemHandler
+        // sets Item_Type after spawning without changing this cached msType.
+        // Require the actual held inventory identity/type, not that cache.
+        if(msType!="" && msType!="Bandage" && !mbBunkerVRHealthLidVisual)return;
+        cMatrixf local=cMatrixf_Identity;
+        tID owner=mBaseObj.GetID();
+        // Batch H: a lid taken off (health_items.hps) stays off this tin entity.
+        // R37 U5 row 6a (user on 1421: the dropped lid "appears on the bandage capsule"): a tin whose lid is
+        // off (BunkerVR_LidOff, mirrored from the inventory item) keeps this callback in every held state and
+        // player state, so the native animation never draws its lid again (1421 deactivated it outside
+        // Held/Normal: the native closed lid came back during equips and state changes).
+        bool lidOff=mBaseObj.GetVarBool("BunkerVR_LidOff");
+        bool active=cLux_VR_MotionControlsActive() && BunkerVRIsHeldBandage() &&
+            (lidOff || (Item_GetHeldState(eItemHandlerHand_Right)==3 &&
+             cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Normal &&
+             cLux_VR_HealthLidVisualFrame(cLux_VR_GetEpoch(),owner,local)!=0));
+        if(active!=mbBunkerVRHealthLidVisual)
+        {
+            mbBunkerVRHealthLidVisual=active;
+            mBaseObj.SetAnimationCallbackActive(active);
+        }
+    }
+    void BunkerVRApplyHealthLidVisual(cMeshEntity@ mesh)
+    {
+        // This runs only after this tin's native animation has committed its
+        // bones. No bone pointers or world references survive the callback.
+        if(!mbBunkerVRHealthLidVisual || mesh is null)return;
+        cBoneState@ lid=mesh.GetBoneStateFromName("j_Tin_Lid");
+        cNode3D@ root=mesh.GetBoneStateRoot();
+        if(lid is null || root is null)return;
+        cMatrixf local=cMatrixf_Identity;
+        tID owner=mBaseObj.GetID();
+        bool lidOff=mBaseObj.GetVarBool("BunkerVR_LidOff");
+        bool live=BunkerVRIsHeldBandage() && Item_GetHeldState(eItemHandlerHand_Right)==3 &&
+            cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Normal;
+        uint frameBits=live?cLux_VR_HealthLidVisualFrame(cLux_VR_GetEpoch(),owner,local):0;
+        // R36: once off, the lid is drawn only while it is really in the hand (bit 8); the pull-path pose
+        // (1 cm over the mouth, valid up to 100 ms after the last sample) is never drawn for an off lid.
+        // R37 U5: and an off lid is collapsed in every other case (not held/Normal included).
+        bool held=frameBits!=0 && (!lidOff || (frameBits&8)!=0);
+        // R37 U5: a lid off its tin and still in the left hand (BunkerVR_LidHeld, health_items.hps, cleared when
+        // it drops) keeps its last pose in the hand on a callback without an in-hand frame (healthlid on 1443: one
+        // such render hid it mid-carry).
+        if(held && lidOff){mBunkerVRLidLocal=local;mbBunkerVRLidLocal=true;}
+        else if(lidOff && mbBunkerVRLidLocal && mBaseObj.GetVarBool("BunkerVR_LidHeld")){local=mBunkerVRLidLocal;held=true;}
+        if(!held)
+        {
+            // Lid off and dropped (its debris is a separate entity): the tin's own lid must not be drawn.
+            // R37 U5 row 6a (user on 1421: the dropped lid "appears on the bandage capsule" hovering; the
+            // R36 fix collapsed this bone with a .0001 scale): the GPU skins with dual quaternions (rotation
+            // and translation only, core/shaders/hpsl/deferred_base_vtx.hpsl), so a scaled bone kept the
+            // lid at full size, pushed out by about its own offset: the hovering lid. The lid's vertices are
+            // weighted to this bone alone, so the bone is moved rigidly 5 km below the tin: far beyond the
+            // 1024 m far clip plane, nothing of it is drawn; the tin vertices (j_Tin_Root) are unaffected.
+            if(!lidOff)return;
+            cMatrixf parentNow=cMath_MatrixMul(lid.GetWorldMatrix(),cMath_MatrixInverse(lid.GetLocalMatrix()));
+            cMatrixf away=lid.GetWorldMatrix();
+            away.SetTranslation(mBaseObj.GetMatrix().GetTranslation()+cVector3f(0,-5000.f,0));
+            lid.SetMatrix(cMath_MatrixMul(cMath_MatrixInverse(parentNow),away));
+            root.UpdateMatrix(true);
+            return;
+        }
+        cMatrixf parent=cMath_MatrixMul(lid.GetWorldMatrix(),cMath_MatrixInverse(lid.GetLocalMatrix()));
+        // Verified native import scale is .01 in the bone basis. The exported
+        // lid frame and item translation are metres; scale the basis once.
+        cMatrixf world=cMath_MatrixMul(mBaseObj.GetMatrix(),
+            cMath_MatrixMul(local,cMath_MatrixScale(cVector3f(.01f))));
+        lid.SetMatrix(cMath_MatrixMul(cMath_MatrixInverse(parent),world));
+        root.UpdateMatrix(true);
+    }
+    void _Global_BunkerVRHealthLidVisualProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || !BunkerVRIsHeldBandage())return;
+        LogNewLine("BUNKER_VR_LID_OWNER_TYPE cached="+msType+" entity="+mBaseObj.GetVarString("Item_Type")+
+            " held="+Item_GetHeldType(eItemHandlerHand_Right));
+        BunkerVRUpdateHealthLidVisualOwner();
+        BunkerVRApplyHealthLidVisual(mBaseObj.GetMeshEntity());
+        cScript_SetGlobalReturnBool(mbBunkerVRHealthLidVisual);
+    }
+
+#endif
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRPinVisual=false;
+    [nosave] bool mbBunkerVRPinHidden=false;
+    void BunkerVRUpdatePinVisualOwner()
+    {
+        if(msType=="Flare")
+        {
+            float pull=mBaseObj.GetVarFloat("BunkerVR_FlarePull");
+            bool active=cLux_VR_MotionControlsActive() && pull>0.f && pull<=1.f;
+            if(active!=mbBunkerVRPinVisual)
+            {mbBunkerVRPinVisual=active;mBaseObj.SetAnimationCallbackActive(active);}
+            return;
+        }
+        if(msType!="Grenade" && msType!="GasGrenade")return;
+        float progress=mBaseObj.GetVarFloat("BunkerVR_PinProgress");
+        bool heldManual=cLux_VR_ManualGrenadesEnabled() && cLux_VR_InteractionEnabled() &&
+            Item_GetHeldEntity(eItemHandlerHand_Right)==mBaseObj.GetName();
+        bool active=cLux_VR_MotionControlsActive() && (progress>0.f || heldManual) && progress>=0.f && progress<=1.f;
+        bool hidden=cLux_VR_MotionControlsActive() && progress==1.f;
+        // Native parent SetVisible(false/true) resets child visibility. While
+        // extracted, reassert the single pin submesh after every owner update.
+        if((hidden || mbBunkerVRPinHidden) && mBaseObj.GetMeshEntity() !is null)
+        {
+            cSubMeshEntity@ sub=mBaseObj.GetMeshEntity().GetSubMeshEntityName(msType=="GasGrenade"?"pin_gas":"m_Pin_Frag");
+            if(sub !is null){sub.SetVisible(!hidden);mbBunkerVRPinHidden=hidden;}
+        }
+        if(active!=mbBunkerVRPinVisual)
+        {
+            mbBunkerVRPinVisual=active;
+            mBaseObj.SetAnimationCallbackActive(active);
+        }
+    }
+    void OnAfterAnimationUpdate(cMeshEntity@ mesh,float timeStep)
+    {
+        if(mbBunkerVRHealthLidVisual){BunkerVRApplyHealthLidVisual(mesh);return;}
+        if(mbBunkerVRPinVisual && msType=="Flare" && mesh !is null)
+        {
+            array<tString> names={"j_flare","j_string_00","j_string_01","j_string_02","j_string_03","j_string_04","j_string_05","j_string_06","j_plug"};
+            array<cMatrixf> poses(9);array<cBoneState@> bones(9);
+            for(uint i=0;i<9;++i)
+            {
+                @bones[i]=mesh.GetBoneStateFromName(names[i]);
+                if(bones[i] is null || !cLux_VR_FlareProgressBonePose(cLux_VR_GetEpoch(),mBaseObj.GetVarFloat("BunkerVR_FlarePull"),i,poses[i]))return;
+            }
+            for(uint i=0;i<9;++i)bones[i].SetMatrix(poses[i]);
+            mesh.GetBoneStateRoot().UpdateMatrix(true);return;
+        }
+        if(!mbBunkerVRPinVisual || (msType!="Grenade" && msType!="GasGrenade") || mesh is null)return;
+        cBoneState@ pin=mesh.GetBoneStateFromName("j_pin");
+        cBoneState@ ring=mesh.GetBoneStateFromName("j_ring");
+        if(pin is null || ring is null)return;
+        cMatrixf pinPose=cMatrixf_Identity,ringPose=cMatrixf_Identity;
+        bool posed=msType=="GasGrenade"?
+            cLux_VR_GasGrenadePinProgressPose(cLux_VR_GetEpoch(),mBaseObj.GetVarFloat("BunkerVR_PinProgress"),pinPose,ringPose):
+            cLux_VR_GrenadePinProgressPose(cLux_VR_GetEpoch(),mBaseObj.GetVarFloat("BunkerVR_PinProgress"),pinPose,ringPose);
+        if(!posed)return;
+        pin.SetMatrix(pinPose);ring.SetMatrix(ringPose);
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+    }
+    void _Global_BunkerVRPinVisualProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || (msType!="Grenade" && msType!="GasGrenade"))return;
+        BunkerVRUpdatePinVisualOwner();
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null)return;
+        mesh.ResetGraphicsUpdated();mesh.UpdateAnimation(0.f);mesh.UpdateLogic(0.f);mesh.PostUpdateLogic(0.f);
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cScript_SetGlobalReturnBool(mbBunkerVRPinVisual);
+    }
+    void _Global_BunkerVRFlareVisualProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || msType!="Flare")return;
+        BunkerVRUpdatePinVisualOwner();
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();if(mesh is null)return;
+        mesh.ResetGraphicsUpdated();mesh.UpdateAnimation(0.f);mesh.UpdateLogic(0.f);mesh.PostUpdateLogic(0.f);
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cScript_SetGlobalReturnBool(mbBunkerVRPinVisual);
+    }
+    void _Global_BunkerVRPreparePin()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_ManualGrenadesEnabled() || !cLux_VR_InteractionEnabled() ||
+            Item_GetHeldEntity(eItemHandlerHand_Right)!=mBaseObj.GetName() ||
+            (msType!="Grenade" && msType!="GasGrenade"))return;
+        BunkerVRUpdatePinVisualOwner();
+        // The VR hand uses the authored idle grip. Pin rendering and targeting
+        // share the same mechanical pose even before the first pull, rather
+        // than querying a native equip-animation blend against an idle surface.
+        OnAfterAnimationUpdate(mBaseObj.GetMeshEntity(),0.f);
+        cScript_SetGlobalReturnBool(mbBunkerVRPinVisual);
+    }
+
+#endif
+#if BUNKER_VR
+    bool BunkerVRKeyItemType()
+    {
+        // Batch K: physical keys (insert and turn at their lock, key_lock.hps).
+        return msType=="PillboxKey" || msType=="CommunicationsKey";
+    }
+    bool BunkerVRWorldAmmoEligible()
+    {
+        // World boxes keep their native contents. Canonical loose rounds use
+        // the separate insertion/recovery contract and authored pinch pose.
+        // Keys are authored static (Mass 0, static physics; key1020 diagnostic);
+        // carrying makes them dynamic, so they need neither a mass nor
+        // dynamic physics to be eligible.
+        bool key=BunkerVRKeyItemType();
+        return (msType=="Ammunition" || msType=="ShotgunAmmunition" || key) &&
+            !BunkerVRSingleRoundSource() && mbCanBePickedUp &&
+            mBaseObj.IsActive() && !mBaseObj.GetInteractionDisabled() &&
+            (key || !mBaseObj.GetStaticPhysics()) && mBaseObj.GetBodyNum()==1 &&
+            mBaseObj.GetMainBody() !is null && (key || mBaseObj.GetMainBody().GetMass()>0) &&
+            mBaseObj.GetMainBody().GetJointNum()==0 && ItemType_WillFit(msType,true) &&
+            (!mbOnlyNeedOne || (!ItemType_IsInInventory(msType) &&
+             !ItemType_IsInInventory(msType,eInventoryInstance_Auxiliary)));
+    }
+    void _Global_BunkerVRWorldAmmoEligible()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRWorldAmmoEligible());
+    }
+    void _Global_BunkerVRRetireStoredBox()
+    {
+        // Called only after successful native collection. DestroyEntity queues
+        // removal. An intact box must not push the player during that interval.
+        if(mbDestroyEntityOnPickup && (msType=="Ammunition" || msType=="ShotgunAmmunition") &&
+           !BunkerVRSingleRoundSource())mBaseObj.SetActive(false);
+    }
+    // 2026-11-10 (user): a world equipment pickup grabbed by a hand that cannot
+    // hold it natively (the left hand for a right-hand item, or a busy right
+    // hand) is carried physically like world ammo, but registered at the grab
+    // (silent native pickup; the cue plays when it is stored at the shoulder
+    // or bag): carried_pickup.hps, touch_selection TryWorldAmmo.
+    bool BunkerVRPlacedGrenade()
+    {
+        return msType=="Grenade" || msType=="GasGrenade";
+    }
+    bool BunkerVREquipmentCarryEligible()
+    {
+        // The capacity pickup consumes its own inventory entry in OnPickUp.
+        // Preserving its world body would allow the same upgrade to run again.
+        return msType!="" && msType!="PocketBag" && msType!="Gun" && msType!="Shotgun" && msType!="Ammunition" &&
+            msType!="ShotgunAmmunition" && !BunkerVRKeyItemType() &&
+            !BunkerVRSingleRoundSource() && mbCanBePickedUp &&
+            mBaseObj.IsActive() && !mBaseObj.GetInteractionDisabled() &&
+            (!mBaseObj.GetStaticPhysics() || BunkerVRPlacedGrenade()) && mBaseObj.GetBodyNum()==1 &&
+            mBaseObj.GetMainBody() !is null && (mBaseObj.GetMainBody().GetMass()>0 || BunkerVRPlacedGrenade()) &&
+            mBaseObj.GetMainBody().GetJointNum()==0 && ItemType_WillFit(msType,true) &&
+            (!mbOnlyNeedOne || (!ItemType_IsInInventory(msType) &&
+             !ItemType_IsInInventory(msType,eInventoryInstance_Auxiliary)));
+    }
+    void _Global_BunkerVRWorldCarryEligible()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRWorldAmmoEligible() || BunkerVREquipmentCarryEligible());
+    }
+    void _Global_BunkerVRCarryWorldAmmo()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!(BunkerVRWorldAmmoEligible() || BunkerVREquipmentCarryEligible()) || !cLux_VR_InteractionEnabled())return;
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        uint64 token=cLux_VR_GrabIntentForOwner(mBaseObj);
+        if(token==0 || body is null || !cLux_VR_GrabIntentMatches(token,body))return;
+        if(BunkerVRPlacedGrenade() && (mBaseObj.GetStaticPhysics() || body.GetMass()<=0))
+        {
+            // These placed pickups can override the stock body's simulation.
+            tID id=body.GetID();
+            bool wasStatic=mBaseObj.GetStaticPhysics();
+            float previousMass=body.GetMass();
+            mBaseObj.SetStaticPhysics(false);
+            @body=cLux_ID_Body(id);
+            if(body is null || !cLux_VR_GrabIntentMatches(token,body))
+            {
+                mBaseObj.SetStaticPhysics(wasStatic);
+                cLux_VR_CancelGrabIntent(token);return;
+            }
+            if(body.GetMass()<=0)body.SetMass(2.f); // both native pickup entities
+            bool prepared=cLux_VR_PrepareDeferredPickup(token,body);
+            if(!prepared){body.SetMass(previousMass);mBaseObj.SetStaticPhysics(wasStatic);}
+            cScript_SetGlobalReturnBool(prepared);return;
+        }
+        if(BunkerVRKeyItemType())
+        {
+            // Same carry setup as physical readables: detach from an authored
+            // parent and simulate as a light dynamic prop while held.
+            tID bodyID=body.GetID();
+            mBaseObj.RemoveEntityAttachment();
+            mBaseObj.SetStaticPhysics(false);
+            if(body.GetMass()<.05f)body.SetMass(.2f);
+            body.SetGravity(true);body.SetCollide(true);
+            // The 2 cm key box tunnels through floors when dropped without
+            // continuous collision (key1027: fell ~7 m below the floor).
+            body.SetContinuousCollision(true);
+            body.SetCollideCharacter(false);
+            body.Enable();
+            mBaseObj.SetSaveDataIsUpdated(true);
+            @body=cLux_ID_Body(bodyID);
+            if(body is null || !cLux_VR_GrabIntentMatches(token,body)){cLux_VR_CancelGrabIntent(token);return;}
+        }
+        // Carrying does not collect this world resource. Native pickup, sound,
+        // map callback, inventory contents and destruction run on stow.
+        cScript_SetGlobalReturnBool(cLux_VR_PrepareDeferredPickup(token,body));
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		mBaseObj.SetAutoSleep(true);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		tString sItemType = apVars.GetVarString("ItemType", "");
+		tString sOverrideItemType = apInstanceVars.GetVarString("ItemType","");
+		if (sOverrideItemType!="")
+			sItemType = sOverrideItemType;
+			
+		if (sItemType=="")
+			Error("[Prop_Pickup] No item type specified in entity or editor for "+mBaseObj.GetName()+" ("+mBaseObj.GetFileName()+")");
+			
+		mBaseObj.SetVarString("Item_Type", sItemType);
+		msType = sItemType;
+			
+		tString sItemContentSubType = apVars.GetVarString("ContentSubType", "");
+		tString sOverrideSubType = apInstanceVars.GetVarString("ContentSubType","");
+		if (sOverrideSubType!="")
+			sItemContentSubType = sOverrideSubType;
+			
+		mlItemContentLevel = apVars.GetVarInt("ContentLevel",0);
+		mlItemCustomContentLevel = apInstanceVars.GetVarInt("ContentLevel",-1);
+		if (mlItemCustomContentLevel!=-1)
+		{
+			mlItemContentLevel = mlItemCustomContentLevel;
+		}
+		
+		mbHighlight = apInstanceVars.GetVarBool("Highlight", true);
+		
+		mBaseObj.SetVarString("Item_Content_SubType", sItemContentSubType);
+		mBaseObj.SetVarInt("Item_Content_Level", mlItemContentLevel);
+		
+		mbOnlyNeedOne = apVars.GetVarBool("OnlyNeedOne",false);
+		mbPutAwayAfter = apVars.GetVarBool("PutAwayAfter",true);
+		
+		mbUseFullnessAnimation = apVars.GetVarBool("UseFullnessAnimation",false);
+		
+		//////////////
+		// Is it meat?
+		if (apVars.GetVarBool("IsRatFood", false))
+		{
+			///////////////////////////
+			// Setup rat food component
+			@mpRatFood = UserComponent_RatFoodComponent_Create(mBaseObj);
+			if (mpRatFood !is null)
+			{
+				mpRatFood.SetAttractEnabled( apVars.GetVarBool("AttractEnabled", true) );
+				mpRatFood.SetAttractDistance( apVars.GetVarFloat("AttractDistance", 5.0f) );
+				mpRatFood.SetFeedingSlotsCount( apVars.GetVarInt("FeedingSlotsCount", 0) );
+				mpRatFood.SetLifetime( apVars.GetVarFloat("LifeTime", -1.f) );
+				mpRatFood.SetPriority( apVars.GetVarInt("Priority", 0) );
+				mpRatFood.SetFoodEntity( apInstanceVars.GetVarString("AltFoodEntity", "") );
+				mpRatFood.SetIsThrownMeat(true);
+			}
+			mbIsRatFood = true;
+		}
+		
+		msAnimationName = apVars.GetVarString("AnimationName", "");
+		
+		mbDestroyEntityOnPickup = apInstanceVars.GetVarBool("DestroyEntityOnPickup", true);
+		mbCanBePickedUp = apInstanceVars.GetVarBool("CanBePickedUp", true);
+		mbExcludeFromRandomization = apInstanceVars.GetVarBool("ExcludeFromRandomization", false);
+
+		tString sPickupSound = apVars.GetVarString("PickupSound", "");
+		msPickupSound = sPickupSound!="" ? sPickupSound : "player/UI/menu/add_inventory";
+		
+		mbIsLockerItem = apInstanceVars.GetVarBool("IsLockerItem", false);
+				
+		mBaseObj.SetFullGameSave(true);
+#if BUNKER_VR
+        BunkerVRStageCarrierConstruction();
+        BunkerVRStageSoldierContact();
+#endif
+#if BUNKER_VR
+        BunkerVRInitRoundShape();
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnUpdate(float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRRestoreCarrier();
+        BunkerVRRefreshCarrierBounds();
+        BunkerVRUpdateSoldierContact();
+        BunkerVRUpdateGunImpact(afTimeStep);
+#endif
+#if BUNKER_VR
+        if(!BunkerVRUpdatePendingRound())return;
+        BunkerVRUpdateRoundShape();
+        BunkerVRUpdateRoundResource();
+        BunkerVRUpdateRoundLanding();
+#endif
+#if BUNKER_VR
+        BunkerVRUpdateHealthLidVisualOwner();
+#endif
+#if BUNKER_VR
+        BunkerVRUpdatePinVisualOwner();
+#endif
+		if (mbUseFullnessAnimation)
+			UpdateFullnessAnimation();
+			
+		if (mbIsRatFood)
+		{
+			if (!mbAddedFood)
+			{
+				mbAddedFood = true;
+				RatHandler_AddFoodEntity(mBaseObj);
+			}
+			
+			if (mpRatFood.GetIsDestroyed())
+			{
+				mBaseObj.GetMap().DestroyEntity(mBaseObj);
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+		 
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{
+	}
+	
+	void UpdateFullnessAnimation()
+	{
+		int numStates = mBaseObj.GetMeshEntity().GetAnimationStateNum();
+		if (numStates <= 0) return;
+		if (mbUseFullnessAnimation)
+		{
+			tString sItem = Item_GetHeld(); 
+			float fFullness = Item_GetFullness(sItem); 
+			int lIdx = 0; 
+			
+			mBaseObj.GetMeshEntity().GetAnimationState(lIdx).SetPaused(true); 
+			mBaseObj.GetMeshEntity().GetAnimationState(lIdx).SetRelativeTimePosition(fFullness);
+		}
+	}
+    	
+	//------------------------------------------------------------
+	
+	bool OnUpdateAutoSleep()
+	{
+#if BUNKER_VR
+        if(mbBunkerVRSoldierContact)return false;
+#endif
+		if (mbUseFullnessAnimation || mbIsRatFood)
+			return false;		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(float afAmount, int alStrength, const tString&in asType, tID a_idSource)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+	}
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody @apBody, iPhysicsBody @apCollideBody, cPhysicsContactData&in aContactData)
+	{
+#if BUNKER_VR
+        BunkerVRRecordGunImpact(apBody,apCollideBody,aContactData);
+#endif
+#if BUNKER_VR
+        BunkerVRRoundLanding(aContactData);
+#endif
+		//Debug:
+		//cLux_AddDebugMessage("Body "+apBody.GetName()+" vs "+apCollideBody.GetName() + "Nrm: " +aContactData.mfMaxContactNormalSpeed + " Tan: "+aContactData.mfMaxContactTangentSpeed, false);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INTERACTION
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{
+#if BUNKER_VR
+        if(msType=="PocketBag" && cLux_VR_MotionControlsActive() &&
+           Item_GetCurrentSlotsCount()>=Item_GetMaxSlotsCount())
+        {
+            mCursor=eCrossHairState_PickUpForbidden;
+            return false;
+        }
+#endif
+		mCursor = eCrossHairState_PickUp;
+		if (mbOnlyNeedOne)
+		{
+			if (ItemType_IsInInventory(msType) || ItemType_IsInInventory(msType, eInventoryInstance_Auxiliary))
+			{
+				mCursor = eCrossHairState_PickUpForbidden;
+				return true;
+			}
+		}
+		if (ItemType_WillFit(msType, true)==false)
+		{
+			mCursor = eCrossHairState_PickUpForbidden;
+		}
+
+		if(!mbCanBePickedUp)
+			mCursor = eCrossHairState_PickUpForbidden;
+
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{
+#if BUNKER_VR
+        uint64 bvrIntent=cLux_VR_GrabIntentForOwner(mBaseObj);
+        if(bvrIntent!=0 && BunkerVRSingleRoundSource())
+        {
+            BunkerVRUpdateRoundResource();
+            // These canonical actors already represent owned live ammunition.
+            // Physical acquisition keeps native permissions and the native
+            // map callback, replacing only inventory credit/destruction.
+            // Native capacity remains authoritative when actually stowing.
+            if(!mbBunkerVRRoundShapeReady ||
+               mbBunkerVRPendingRound || !mbBunkerVRRoundResourceReady || !mbCanBePickedUp ||
+               (mbOnlyNeedOne && (ItemType_IsInInventory(msType) ||
+                ItemType_IsInInventory(msType,eInventoryInstance_Auxiliary))))return false;
+            tID bvrOwner=mBaseObj.GetID(),bvrBody=apBody.GetID();
+            if(!cLux_VR_StartPhysicalGrab(bvrIntent,apBody))return false;
+            cLuxProp@ current=cLux_ID_Prop(bvrOwner);
+            @apBody=cLux_ID_Body(bvrBody);
+            if(current is null || apBody is null || !current.IsActive() || current.GetInteractionDisabled() ||
+               !cLux_VR_GrabIntentMatches(bvrIntent,apBody))return false;
+            return cLux_VR_AcceptPhysicalGrab(bvrIntent,apBody);
+        }
+#endif
+		if(!mbCanBePickedUp)
+			return false;
+		
+		if (ItemType_WillFit(msType, true)==false)
+		{
+			Hint_ShowPrompt("Hints", "HintInventoryFull", false, 1.f, false);
+			return false;
+		}
+			
+		if (mbOnlyNeedOne)
+		{
+			if (ItemType_IsInInventory(msType) || ItemType_IsInInventory(msType, eInventoryInstance_Auxiliary))
+				return false;
+		}
+		
+		bool bBunkerVRPickupCue=true;
+#if BUNKER_VR
+        // A VR grab collects silently; the cue belongs to the later stow.
+        if(cScript_GetGlobalVarInt("BVR_PickupCue")==1)
+        {bBunkerVRPickupCue=false;cScript_SetGlobalVarString("BVR_PickupCueSound",msPickupSound);}
+#endif
+		if (bBunkerVRPickupCue)
+		mBaseObj.PlaySound("PickupSound",msPickupSound,true, true);
+		
+		PickUp();
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		return mCursor;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void PickUp()
+	{
+		iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+		pHandler.PickUpEntity(mBaseObj.GetName(), false, mbPutAwayAfter, mbDestroyEntityOnPickup);
+		
+		if (mbDestroyEntityOnPickup)
+			RatHandler_RemoveFoodEntity(mBaseObj.GetID());
+			
+		cLux_AddDebugMessage("mbIsLockerItem " + mbIsLockerItem);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemStartPutAway() {}
+	void _Global_IsBeingPutAway() {}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanBeHighlighted()
+	{
+		cScript_SetGlobalReturnBool(mbHighlight);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetCanBeHighlighted()
+	{
+		mbHighlight = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetAnimationName()
+	{
+		tString sAnimName = msAnimationName;
+		cScript_SetGlobalReturnString(sAnimName);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetAnimationNameSpecific()
+	{
+		cScript_SetGlobalReturnString("");
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetAnimationName()
+	{
+		msAnimationName = cScript_GetGlobalArgString(0);
+	}
+
+	//------------------------------------------------------------
+	
+	void _Global_SetCanBePickedUp()
+	{
+		mbCanBePickedUp = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanBePickedUp()
+	{
+		cScript_SetGlobalArgBool(0,mbCanBePickedUp);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_CopyFromItemEntity_Base()
+	{
+		tString sDest = cScript_GetGlobalArgString(0);
+
+		if (msAnimationName != "")
+		{
+			cScript_SetGlobalArgString(0, msAnimationName);
+			cScript_RunGlobalFunc(sDest, "cScrPropPickup", "_Global_SetAnimationName");
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_CopyFromItemEntity()
+	{
+		tString sDest = cScript_GetGlobalArgString(0);
+		
+		// Copy properties we need to preserve!
+#if BUNKER_VR
+        if (cLux_VR_MotionControlsActive() && mBaseObj.GetVarBool("BunkerVR_TorchStateSaved"))
+        {
+            cLuxProp@ receiver = Map_GetProp(sDest);
+            if (receiver !is null && receiver.GetClassName()=="cScrPropTorch")
+            {
+                cScript_SetGlobalArgFloat(0, mBaseObj.GetVarFloat("Item_Health"));
+                cScript_SetGlobalArgBool(1, mBaseObj.GetVarBool("BunkerVR_TorchPreviouslyLit"));
+                cScript_RunGlobalFunc(sDest, "cScrPropTorch", "_Global_CopyValues");
+            }
+        }
+#endif
+
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemTakenOut()
+	{
+		tString sItem = cScript_GetGlobalArgString(0);
+	}
+
+	//------------------------------------------------------------
+
+	void _Global_OnItemPutAway()
+	{
+		tString sItem = cScript_GetGlobalArgString(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemThrown()
+	{
+		tString sItemType = cScript_GetGlobalArgString(0);
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_OnHeldItemDrop()
+	{
+		
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_GetExcludeFromRandomization()
+	{
+		cScript_SetGlobalReturnBool(mbExcludeFromRandomization);
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_SetExcludeFromRandomization()
+	{
+		mbExcludeFromRandomization = cScript_GetGlobalArgBool(0);
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_SetIsLockerItem()
+	{
+		mbIsLockerItem = cScript_GetGlobalArgBool(0);;
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_GetIsLockerItem()
+	{
+		cScript_SetGlobalReturnBool(mbIsLockerItem);
+	}
+	
+	//--------------------------------------------------------------
+	// This is SOLELY for the sketchbook in the wreck level - I didn't want to
+	// add a whole new prop class just for this.
+	
+	void _Global_SetUpGui()
+	{
+		tString sSubMesh = cScript_GetGlobalArgString(0);
+		tString sGuiFunction = cScript_GetGlobalArgString(1);
+		cVector2f vScreenSize = cScript_GetGlobalArgVector2f(2);
+		SetUpGui(sSubMesh, sGuiFunction, vScreenSize);
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetUpGui(const tString& in asSubmesh, const tString& in asGuiFunction, const cVector2f avScreenSize)
+	{
+		mBaseObj.DisableSubMeshMerge(asSubmesh);
+		mBaseObj.CreateAndSetupGui(asSubmesh, cColor(1,1,1,1), cColor(1,1,1,1), cColor(1,1,1,1), avScreenSize);
+		mBaseObj.SetOnGuiFunction(asGuiFunction);
+		mBaseObj.SetGuiVariableFPS(5);
+		mBaseObj.SetGuiActive(true);
+		mBaseObj.SetGuiUpdateWhenOutOfView(false);
+	}
+	
+	//------------------------------------------------------------
+
+	void _Global_OnMapLeave()
+	{
+	}
+
+	//------------------------------------------------------------
+
+	void _Global_OnMapEnter()
+	{
+	}
+	
+	//------------------------------------------------------------
+
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		return afStartY;
+	}
+	
+	void OnRenderSolid(cRendererCallbackFunctions@ apFunctions)
+	{
+		if (mbIsRatFood && Entity_IsInteractedWith(mBaseObj.GetName())==false)
+		{
+			cBoundingVolume@ pBoundingVol = mBaseObj.GetMeshEntity().GetBoundingVolume();
+			if (pBoundingVol is null)
+			{
+				cLux_AddDebugMessage("[Pickup] Food entity bounding Volume is NULL");
+				return;
+			}
+			
+			apFunctions.GetLowLevelGfx().DrawBoxMinMax(pBoundingVol.GetMin(), pBoundingVol.GetMax(), cColor_Green * 5.f);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	[nosave] tString msType;
+	[nosave] eCrossHairState mCursor = eCrossHairState_PickUp;
+	
+	// Meat
+	[volatile] iScrRatFoodComponent_Interface@ mpRatFood = null;
+	bool mbIsRatFood = false;
+	
+	int mlItemContentLevel;
+	int mlItemCustomContentLevel;
+	int mlLuckyRoll = 30;
+	bool mbOnlyNeedOne = false;
+	bool mbPutAwayAfter = true;
+	bool mbUseFullnessAnimation = false;
+	bool mbHighlight = true;
+	tString msAnimationName; //Saved because it is a value copied between entities
+	tString msPickupSound;
+	bool mbDestroyEntityOnPickup = true;
+	bool mbCanBePickedUp = true;
+	bool mbAddedFood = false;
+	bool mbExcludeFromRandomization = false;
+	bool mbIsLockerItem = false;
+	
+	//------------------------------------------------------------
+}	

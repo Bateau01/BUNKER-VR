@@ -1,0 +1,701 @@
+#include "interfaces/PlayerState_Interface.hps"
+#include "custom/player/PlayerState_UsingItem_Base.hps"
+#include "base/InputHandler_Types.hps"
+#include "player/Player_Types.hps"
+#include "custom/helpers/helper_items.hps"
+#include "custom/helpers/helper_props_custom.hps"
+#include "helpers/helper_effects.hps"
+
+#include "custom/helpers/helper_particle_settings.hps"
+
+//------------------------------------------------------------
+
+const float gfUseThrowable_DefaultThrowImpulse = 15.0f;
+
+//------------------------------------------------------------
+
+class cScrPlayerState_UsingThrowable : iScrPlayerState_UsingItem_Base, iScrPlayerState_Interface
+{
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRThrowBusy=false;
+    [nosave] bool mbBunkerVRThrowDone=false;
+    [nosave] uint mlBunkerVRThrowSerial=0;
+    [nosave] tString msBunkerVRThrown="";
+    bool BunkerVRManualGrenadeOwner()
+    {
+        return (msItemType=="Grenade" || msItemType=="GasGrenade") && cLux_VR_ManualGrenadesEnabled() &&
+            Item_GetHeldType(eItemHandlerHand_Right)==msItemType &&
+            Item_GetHeldEntity(eItemHandlerHand_Right)==msItemEntity;
+    }
+    bool BunkerVRManualThrowableOwner()
+    {
+        return BunkerVRManualGrenadeOwner() || (msItemType=="Flare" && cLux_VR_ManualGrenadesEnabled() &&
+            Item_GetHeldType(eItemHandlerHand_Right)==msItemType &&
+            Item_GetHeldEntity(eItemHandlerHand_Right)==msItemEntity);
+    }
+    void _Global_BunkerVRManualUpdate()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!BunkerVRManualGrenadeOwner())return;
+        bool result=BunkerVRTryReleaseThrowable();
+        if(cLux_VR_RoundSaveProbe())mbAutoEquipNextItem=false;
+        cScript_SetGlobalReturnBool(result);
+    }
+    void _Global_BunkerVRManualLifetimeProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || !BunkerVRManualGrenadeOwner())return;
+        int animation=mlAnimState;float delay=mfThrowDelay;
+        bool allow=mbAllowLeavingState;
+        OnUse();
+        bool ok=mlAnimState==animation && mfThrowDelay==delay && !mbLeaveState;
+        Update(.01f);
+        ok=!mbLeaveState && mbAllowLeavingState==allow &&
+            Item_GetHeldEntity(eItemHandlerHand_Right)==msItemEntity && ok;
+        cScript_SetGlobalReturnBool(ok);
+    }
+    void _Global_BunkerVRNativeUseProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || BunkerVRManualGrenadeOwner())return;
+        OnUse();
+        cScript_SetGlobalReturnBool(mlAnimState==eUsingItemAnimState_Use);
+    }
+    bool BunkerVRCommitThrowable(uint64 releaseTicket=0)
+    {
+        if(mbBunkerVRThrowBusy || mbBunkerVRThrowDone || !cLux_VR_InteractionEnabled() ||
+            mBaseObj.mpPlayer.GetCurrentStateId()!=mBaseObj.GetId() || !CheckCanUse() || mbLeaveState) return false;
+        // Normal_Custom gates generic item entry on these native restrictions.
+        // They may change after entry; recheck before creation or inventory debit.
+        if(Player_GetUnderwater() || !Player_GetCanEquipItems())return false;
+        uint kind=msItemType=="Grenade"?0:(msItemType=="Flare"?1:2);
+        if(msItemType!="Grenade" && msItemType!="Flare" && msItemType!="GasGrenade")return false;
+        if((kind==0 && mBaseObj.GetId()!=ePlayerState_Custom_UsingGrenade) ||
+            (kind==1 && mBaseObj.GetId()!=ePlayerState_Custom_UsingFlare) ||
+            (kind==2 && mBaseObj.GetId()!=ePlayerState_Custom_UsingGasGrenade))return false;
+        uint64 epoch=cLux_VR_GetEpoch();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        cLuxProp@ held=cLux_ID_Prop(m_idItemEntity);
+        if(map is null || held is null || held.GetName()!=Item_GetHeldEntity(eItemHandlerHand_Right))return false;
+        tString itemID=Item_GetHeld(eItemHandlerHand_Right);
+        tString heldName=held.GetName();
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null)return false;
+        iScrItem@ item=handler.GetItemByID(itemID);
+        if(item is null || item.GetTypeID()!=msItemType || item.GetAmount()<1)return false;
+        // Removing the pin changes inventory-owned mechanical state only.
+        // A fused native grenade must not exist until extraction is complete.
+        if(kind!=1 && item.BunkerVRGetPinProgress()!=1.f)return false;
+        int amount=item.GetAmount();
+        cMatrixf pose=cMatrixf_Identity;
+        uint64 frame=cLux_VR_ThrowablePose(epoch,kind,pose);
+        if(frame==0 || (releaseTicket!=0 && frame!=releaseTicket))return false;
+        tString name="BunkerVR_Thrown_"+msItemType+"_"+epoch+"_"+(++mlBunkerVRThrowSerial);
+        if(map.GetEntityByName(name) !is null)return false;
+        mbBunkerVRThrowBusy=true;
+        cLuxProp@ thrown=null;
+        if(mbUseQualitySetting)
+            @thrown=cLux_ToProp(ParticleSetting_CreateEntityFromSetting(map,name,msThrowEnt,pose,cVector3f(1.f)));
+        else
+        {
+            map.CreateEntity(name,msThrowEnt,pose,cVector3f(1.f));
+            if(epoch==cLux_VR_GetEpoch())@thrown=cast<cLuxProp>(map.GetEntityByName(name));
+        }
+        if(epoch!=cLux_VR_GetEpoch()) { mbBunkerVRThrowBusy=false; return false; }
+        bool valid=thrown !is null && cLux_ID_Prop(m_idItemEntity) !is null &&
+            Item_GetHeld(eItemHandlerHand_Right)==itemID && Item_GetHeldEntity(eItemHandlerHand_Right)==heldName && handler.GetItemByID(itemID) !is null;
+        if(valid)valid=handler.GetItemByID(itemID).GetAmount()==amount && BunkerVR_ApplyThrowableMotion(epoch,frame,thrown.GetID());
+        if(!valid)
+        {
+            if(thrown !is null)map.DestroyEntity(thrown);
+            mbBunkerVRThrowBusy=false; return false;
+        }
+        tID thrownID=thrown.GetID();
+        Item_SetPlayUnequipAnim(itemID,false);
+        Item_Unequip(itemID,true);
+        Item_RemoveFromInventory(itemID);
+        if(epoch!=cLux_VR_GetEpoch()) { mbBunkerVRThrowBusy=false; return false; }
+        @thrown=cLux_ID_Prop(thrownID);
+        @item=handler.GetItemByID(itemID);
+        bool debited=false;
+        if(amount==1)debited=item is null;
+        else debited=item !is null && item.GetAmount()==amount-1;
+        if(!debited || thrown is null || thrown.GetMainBody() is null)
+        {
+            if(thrown !is null)map.DestroyEntity(thrown);
+            mbBunkerVRThrowBusy=false; return false;
+        }
+        // These native setters do not invoke authored callbacks. Retain native
+        // collision, gravity, mass, fuse and quality-selected effects.
+        thrown.GetMainBody().SetThrownByPlayer(true);
+        // R88l (audit: thrown grenades, gas grenades and flares skipped the player-capsule exclusion; native
+        // ThrowProp switches collision, characters included, off for 0.1 s, PlayerState_UsingThrowable.hps:572-611):
+        // the same player-only release quarantine as bottles (fire_items). Velocity, collision and noise unchanged.
+        cLux_VR_ExcludeSpawnFromPlayerCapsule(epoch,thrown.GetMainBody());
+        thrown.EnableBodyCollisionCallback();
+        thrown.SetStaticPhysics(false);
+        thrown.SetAllowBreakCloseToCreation(true);
+        if(kind==2)thrown.SetVarBool("IsGasGrenade",true);
+        if(kind==0)Player_AddAimAssistTarget(thrownID);
+        mbBunkerVRThrowDone=true; mbBunkerVRThrowBusy=false;
+        // User decision 2026-11-12: "Grenades shouldn't auto-equip if one is
+        // thrown." (native ThrowProp auto-equips the next one; in VR the hand
+        // that threw stays empty, as the flare ignition route already does).
+        msBunkerVRThrown=name; mbAutoEquipNextItem=false; mbLeaveState=true;
+        GameStats_IncreaseEntryAmount(kind==0?int(eHeroStats_GrenadesThrown):
+            (kind==1?int(eHeroStats_FlaresThrown):int(eHeroStats_GasGrenadesThrown)));
+        cLux_VR_WeaponFeedback(epoch,cLux_VR_ItemSide(epoch),3);   // R38 A1: the throwing hand
+        // R88i (audit: VR grenade, gas grenade and flare throws were silent): Henri's native throw clips play this
+        // event at the release (player_bunker.ent tool_grenade_throw_rarm / tool_gas_grenade_throw_rarm /
+        // tool_flare_throw_rarm, PlaySound t=1), at the player as the clip's PlayerBody.
+        Sound_CreateAtEntity("BunkerVR_ThrowSound",kind==1?"weapons/throwables/flare/throw":"weapons/throwables/grenade/throw","player");
+        tString callback="void OnThrowItem(const tString &in asEntity)";
+        if(map.ScriptMethodExists(callback) && map.ScriptPrepare(callback))
+        {
+            map.SetArgString(0,name); map.ScriptExecute();
+            // No engine object is accessed after this authored callback.
+        }
+        return true;
+    }
+    bool BunkerVRTryReleaseThrowable(bool flareReady=false)
+    {
+        cLuxProp@ held=cLux_ID_Prop(m_idItemEntity);
+        if(held is null)return false;
+        bool eligible=!mbBunkerVRThrowBusy && !mbBunkerVRThrowDone && !mbLeaveState &&
+            mBaseObj.mpPlayer.GetCurrentStateId()==mBaseObj.GetId() && CheckCanUse() &&
+            !Player_GetUnderwater() && Player_GetCanEquipItems() &&
+            held.GetName()==Item_GetHeldEntity(eItemHandlerHand_Right) &&
+            !cScript_GetGlobalVarBool("BVR_ThrowableStowZone");   // R88i: a release in the stow zone is a stow, never a throw
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        iScrItem@ item=handler is null?null:handler.GetItemByID(Item_GetHeld(eItemHandlerHand_Right));
+        bool ready=item !is null && item.GetTypeID()==msItemType &&
+            (((msItemType=="Grenade" || msItemType=="GasGrenade") && item.BunkerVRGetPinProgress()==1.f) || (msItemType=="Flare" && flareReady));
+        uint64 ticket=cLux_VR_ThrowableRelease(cLux_VR_GetEpoch(),held.GetID(),eligible,ready);
+        return ticket!=0 && BunkerVRCommitThrowable(ticket);
+    }
+    void _Global_BunkerVRReleaseProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe())return;
+        // Flare ignition is omitted by this fixture, explicitly supplied ready.
+        bool result=BunkerVRTryReleaseThrowable(msItemType=="Flare");
+        mbAutoEquipNextItem=false;
+        cScript_SetGlobalReturnBool(result);
+    }
+    void _Global_BunkerVRCommitProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe())return;
+        bool result=BunkerVRCommitThrowable();
+        // Fixture supplies its own cleanup, not native auto-equip of a possible
+        // unrelated inventory entry. (The production commit no longer
+        // auto-equips either: user decision 2026-11-12.)
+        mbAutoEquipNextItem=false;
+        cScript_SetGlobalReturnBool(result);
+    }
+    void _Global_BunkerVRCreationFailureProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || msItemType!="Flare")return;
+        tString path=msThrowEnt;
+        msThrowEnt="entities/bunker_vr/private_missing_flare_payload.ent";
+        bool accepted=BunkerVRCommitThrowable();
+        msThrowEnt=path;
+        cScript_SetGlobalReturnBool(!accepted && !mbBunkerVRThrowBusy && !mbBunkerVRThrowDone);
+    }
+    void _Global_BunkerVRCommitNameProbe()
+    {
+        // HPL global returns share one converted value; Bool overwrites String.
+        cScript_SetGlobalReturnString(cLux_VR_RoundSaveProbe()?msBunkerVRThrown:"");
+    }
+    void _Global_BunkerVRFlareCancellationProbe()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || msItemType!="Flare" || !BunkerVRManualThrowableOwner())return;
+        int animation=mlAnimState;float delay=mfThrowDelay;
+        bool hold=mlUseItemMode==eUseItemMode_Hold && !cInput_IsTriggered(mlUseAction);
+        OnUse();bool suppressed=animation==mlAnimState && delay==mfThrowDelay;
+        Update(.01f);
+        bool cancelled=hold && mbLeaveState && Player_GetCanRun();
+        LogNewLine("BUNKER_VR_FLARE_CANCEL_NATIVE "+(suppressed && cancelled)+" hold="+hold+" leave="+mbLeaveState);
+        cScript_SetGlobalReturnBool(suppressed && cancelled);
+    }
+    // Called only from the manual pull owner. Native permission and a consumed
+    // full-pull grant remain separate from successful physical acquisition.
+    // Bounded troubleshooting (R13 #9): why a granted ignition was refused here.
+    [nosave] int mlBunkerVRIgniteLogs=0;
+    void BunkerVRIgniteLog(const tString &in step)
+    {
+        if(mlBunkerVRIgniteLogs>=16)return;
+        ++mlBunkerVRIgniteLogs;
+        LogNewLine("BunkerVR flare ignition refused: step="+step+" type="+msItemType+" canUse="+CheckCanUse()+
+            " leave="+mbLeaveState+" busy="+mbBunkerVRThrowBusy+" done="+mbBunkerVRThrowDone+
+            " equip="+Player_GetCanEquipItems()+" heldEntity="+Item_GetHeldEntity(eItemHandlerHand_Right));
+    }
+    void _Global_BunkerVRIgniteFlare()
+    {
+        cScript_SetGlobalReturnString("");
+        if(msItemType!="Flare" || mBaseObj.GetId()!=ePlayerState_Custom_UsingFlare ||
+            mBaseObj.mpPlayer.GetCurrentStateId()!=mBaseObj.GetId() ||
+            !cLux_VR_InteractionEnabled() || !CheckCanUse() || mbLeaveState ||
+            mbBunkerVRThrowBusy || mbBunkerVRThrowDone ||
+            Player_GetUnderwater() || !Player_GetCanEquipItems()){BunkerVRIgniteLog("permission");return;}
+        uint64 epoch=cLux_VR_GetEpoch();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        cLuxProp@ source=cLux_ID_Prop(m_idItemEntity);
+        tString itemID=Item_GetHeld(eItemHandlerHand_Right);
+        if(map is null || source is null || source.GetName()!=Item_GetHeldEntity(eItemHandlerHand_Right)){BunkerVRIgniteLog("source");return;}
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        iScrItem@ item=handler is null?null:handler.GetItemByID(itemID);
+        if(item is null || item.GetTypeID()!="Flare" || item.GetAmount()<1){BunkerVRIgniteLog("item");return;}
+        int amount=item.GetAmount();tID sourceID=source.GetID();
+        cMatrixf pose=cMatrixf_Identity;
+        if(cLux_VR_ThrowablePose(epoch,1,pose)==0){BunkerVRIgniteLog("pose");return;}
+        tString name="BunkerVR_BurningFlare_"+epoch+"_"+(++mlBunkerVRThrowSerial);
+        if(map.GetEntityByName(name) !is null)return;
+        mbBunkerVRThrowBusy=true;
+        cLuxProp@ burning=cLux_ToProp(ParticleSetting_CreateEntityFromSetting(map,name,msThrowEnt,pose,cVector3f(1.f)));
+        if(epoch!=cLux_VR_GetEpoch()){mbBunkerVRThrowBusy=false;cScript_SetGlobalReturnString("");return;}
+        bool valid=burning !is null;
+        if(valid)valid=burning.GetName()==name && burning.GetBodyNum()==1 && burning.GetMainBody() !is null;
+        if(valid)valid=cLux_ID_Prop(sourceID) !is null && Item_GetHeld(eItemHandlerHand_Right)==itemID &&
+            handler.GetItemByID(itemID) !is null;
+        if(valid)valid=handler.GetItemByID(itemID).GetAmount()==amount && CheckCanUse() && !mbLeaveState;
+        uint64 held=valid?cLux_VR_TransferFlareBody(epoch,sourceID,true,map.GetPhysicsWorld(),burning.GetMainBody(),burning):0;
+        if(held==0)
+        {
+            BunkerVRIgniteLog(valid?"transfer":"create");
+            if(cLux_VR_RoundSaveProbe())
+            {
+                LogNewLine("BUNKER_VR_FLARE_ACQUIRE_REJECT created="+valid+" name="+name);
+                if(valid)cScript_SetGlobalVarString("BVR_RejectedFlareCleanup",name);
+            }
+            if(burning !is null && burning.GetName()==name)map.DestroyEntity(burning);
+            mbBunkerVRThrowBusy=false;cScript_SetGlobalReturnString("");return;
+        }
+        tID burningID=burning.GetID();
+        Item_SetPlayUnequipAnim(itemID,false);
+        Item_Unequip(itemID,true);
+        Item_RemoveFromInventory(itemID);
+        if(epoch!=cLux_VR_GetEpoch()){mbBunkerVRThrowBusy=false;cScript_SetGlobalReturnString("");return;}
+        @item=handler.GetItemByID(itemID);@burning=cLux_ID_Prop(burningID);
+        bool debited=amount==1?(item is null):(item !is null && item.GetAmount()==amount-1);
+        if(!debited || burning is null || !cLux_VR_PhysicallyHeldEntity(epoch,burningID))
+        {
+            // R87 (left-hand parity): the burning flare went to the flare hand (VR_ItemSide), which
+            // is the LEFT hand when held left-handed; release whichever hand holds this exact body.
+            for(uint h=0;h<2;++h)if(cLux_VR_HandHoldsEntity(epoch,h,burningID))cLux_VR_ReleaseHeldGrip(epoch,h);
+            // A successful debit owns a real burning world object even if a
+            // callback cancelled its handoff. Never delete a consumed item.
+            bool consumed=item is null || item.GetAmount()<amount;
+            if(!consumed && burning !is null)map.DestroyEntity(burning);
+            mbBunkerVRThrowBusy=false;cScript_SetGlobalReturnString("");return;
+        }
+        burning.SetVarBool("BunkerVR_FlarePendingThrow",true);
+        burning.PlaySound("BunkerVR_FlareIgnite","weapons/throwables/flare/ignite",true,false);
+        mbBunkerVRThrowDone=true;mbBunkerVRThrowBusy=false;
+        if(cLux_VR_RoundSaveProbe())cScript_SetGlobalVarString("BVR_FlareIgnited",name);
+        // The burning body occupies the hand independently of inventory. Let
+        // the native leave handler restore movement, but do not equip over it.
+        mbAutoEquipNextItem=false;
+        if(mBaseObj.mpPlayer.GetCurrentStateId()==mBaseObj.GetId())mBaseObj.mpPlayer.ChangeState(ePlayerState_Normal);
+        if(epoch==cLux_VR_GetEpoch())cScript_SetGlobalReturnString(name);
+    }
+
+#endif
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		iScrPlayerState_UsingItem_Base::Init();
+		msItemPrompt = "ThrowItem";
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ENTER MAP
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnMapEnter(cLuxMap @apMap) 
+	{
+		/////////////
+		// Preload
+		Entity_Preload(msThrowEnt);
+	}
+
+	void OnMapLeave(cLuxMap @apMap) {}
+	
+	//------------------------------------------------------------
+	
+	void CreateWorldEntities(cLuxMap @apMap) {}	
+	void DestroyWorldEntities(cLuxMap @apMap) {}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnEnterState(int alPrevStateId)
+	{		
+		////////////////
+		// Enter base
+		iScrPlayerState_UsingItem_Base::OnEnterState(alPrevStateId);
+#if BUNKER_VR
+        mbBunkerVRThrowBusy=false; mbBunkerVRThrowDone=false; msBunkerVRThrown="";
+        if(BunkerVRManualThrowableOwner())mbAutoEquipNextItem=false;
+#endif
+		
+		////////////////
+		// Setup vars		
+		if (mbUsesLighter) 
+			EquipLighterInLeftHand();
+		
+		mfThrowDelay = mfMaxThrowDelay;
+		
+		////////////////
+		// Setup body
+		SetupPitchFade(mfThrowableMinPitch, mfThrowableMaxPitch, mfThrowablePitchFadeTime, false);
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnLeaveState(int alNextStateId)
+	{				
+		////////////////
+		// Leave base
+		iScrPlayerState_UsingItem_Base::OnLeaveState(alNextStateId);
+	}
+	
+	//------------------------------------------------------------
+	
+	void Update(float afTimeStep)
+	{			
+		////////////////
+		// Update base
+#if BUNKER_VR
+        if(mbBunkerVRThrowDone && mbLeaveState)
+        {
+            mbLeaveState=false;
+            mBaseObj.mpPlayer.ChangeState(ePlayerState_Normal);
+            return;
+        }
+        bool bvrAllowLeave=mbAllowLeavingState;
+        if(BunkerVRManualGrenadeOwner())mbAllowLeavingState=false;
+#endif
+		iScrPlayerState_UsingItem_Base::Update(afTimeStep);
+#if BUNKER_VR
+        mbAllowLeavingState=bvrAllowLeave;
+#endif
+		
+		//////////////////
+		// Throw delay
+		if (mfThrowDelay < mfMaxThrowDelay)
+		{
+			mfThrowDelay += afTimeStep;
+			if (mfThrowDelay >= mfMaxThrowDelay)
+				ThrowProp(msThrowEnt);
+		}
+	}
+	
+	void UpdateAnimationStates(float afTimeStep) override
+	{
+		////////////////
+		// Throw
+		if (mlAnimState == eUsingItemAnimState_Use)
+		{
+			///////////////
+			// Update state
+			int lState = UpdateStateAnims(msThrowAnim_R, msThrowAnim_L, msThrowAnim_Item, false, true, 0.1f);
+			
+			////////////////
+			// Entered state, throw!
+			if (lState == 1)
+			{
+				//if (msThrowAnim_Head != "")
+				//	PlayerBody_PlayAdditiveCameraAnimation(msThrowAnim_Head, false, 0.1f, 1.f);
+				
+				if (mbUsesLighter)
+				{
+					if (msThrowAnim_Lighter != "")
+					{
+						tString sLighter = Item_GetTempRTUItemEntity();
+						Entity_PlayAnimation(sLighter, msThrowAnim_Lighter);
+					}
+					Item_RemoveTempRTUItem(msThrowAnim_L);
+				}
+				
+				if (mfMaxThrowDelay > 0)
+					mfThrowDelay = 0.f;
+				else
+					ThrowProp(msThrowEnt);
+			}
+			
+			////////////////
+			// State over?
+			if (lState == -1)
+			{
+				mBaseObj.mpPlayer.ChangeState(ePlayerState_Normal);
+			}
+		}
+		
+		else
+		{
+			iScrPlayerState_UsingItem_Base::UpdateAnimationStates(afTimeStep);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	bool CheckCanUse() 
+	{
+		return mlAnimState == eUsingItemAnimState_Intro || iScrPlayerState_UsingItem_Base::CheckCanUse();
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnUse() 
+	{
+#if BUNKER_VR
+        if(BunkerVRManualThrowableOwner())return;
+#endif
+		///////////////////////////
+		// Skip throwing if near generator or fuel tap
+		if (msItemType == "FuelBottle" && 
+			Generator_GetPlayerNearFuelHatch())
+		{			
+			return;
+		}
+		
+		if ((msItemType == "EmptyBottle" ||
+			 msItemType == "EmptyMolotovCocktail") &&
+			Generator_GetPlayerNearFuelTap())
+		{
+			return;
+		}
+		
+		///////////////////////////
+		// Use item
+		ChangeAnimState(eUsingItemAnimState_Use);
+		
+		////////////////
+		// Ignite lighter?
+		if (mbUsesLighter)
+		{
+			cScript_RunGlobalFunc(Item_GetTempRTUItemEntity(), "cScrPropLighter", "_Global_IgniteInstantly");	
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool OnAnalogInput(int alAnalogId, const cVector3f &in avAmount)
+	{
+		return iScrPlayerState_UsingItem_Base::OnAnalogInput(alAnalogId, avAmount);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPERS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void ThrowProp(const tString &in asThrowEnt)
+	{
+		//////////////////
+		// Auto equip next item!
+		mbAutoEquipNextItem = true;
+		
+		//////////////////
+		// Get prop
+		cLuxProp@ pProp = cLux_ID_Prop(m_idItemEntity);
+		if (pProp is null) return;
+			
+		tString sProp = pProp.GetName();
+		tString sItem = Item_GetHeld(eItemHandlerHand_Right);
+		cMatrixf mtxTransform = pProp.GetMatrix();
+				
+		//////////////////
+		// Remove item
+		Item_SetPlayUnequipAnim(sItem, false);
+		Item_Unequip(sItem, true);
+		Item_RemoveFromInventory(sItem);
+				
+		//////////////////
+		// Create throw prop
+
+		cLuxProp@ pThrownProp = null;
+		cLuxMap@ pMap = cLux_GetCurrentMap();
+
+		if (pMap !is null)
+		{
+			if(mbUseQualitySetting)
+			{
+				@pThrownProp = cLux_ToProp(ParticleSetting_CreateEntityFromSetting(pMap, sProp + "_thrown", asThrowEnt, mtxTransform, cVector3f(1.f)));
+			}
+			else
+			{
+				pMap.CreateEntity(sProp + "_thrown", asThrowEnt, mtxTransform, cVector3f(1.f));
+				@pThrownProp = cLux_ToProp(pMap.GetLatestEntity());
+			}
+		}
+		
+		//////////////////
+		// Throw it!
+		if (pThrownProp !is null)
+		{	
+			/////////////////////
+			// Check if should disable collision for a short while to avoid bouncing back
+			// (Only if not standing in front of a wall)
+			bool bDeactivateCollision = false;
+			float fRayLength = 2.f;
+			
+			cCamera@ pCam = mBaseObj.mpPlayer.GetCamera();
+			cVector3f vDirection = pCam.GetForward();		
+			cVector3f vCamPos = pCam.GetPosition();
+			cVector3f vLosEnd = vCamPos + (vDirection * fRayLength);
+				
+			bool bClear = cLux_CheckLineOfSight(vCamPos,  vLosEnd,  false,  false, null);
+			if (bClear)
+			{
+				bDeactivateCollision = true;
+				pMap.AddTimer(pThrownProp.GetName(), 0.1f, "$_Throwable_ActivateThrownCollision");
+			}
+			
+			//////////////////////
+			// Get point looked at		
+			float fThrowRayLength = 20;
+			float fHitDist;
+			cVector3f vHitNrm;
+			iPhysicsBody@ pTargetBody = cLux_GetClosestBody(vCamPos, vDirection, fThrowRayLength, fHitDist, vHitNrm);
+			if (pTargetBody is null) fHitDist = fThrowRayLength;
+			cVector3f vTargetPos = vCamPos + vDirection * fHitDist;
+			
+			float fUpForce = (fHitDist/fThrowRayLength) * 6;
+			float fFwdForce = cMath_Easing(eEasing_ExpoOut, (fHitDist/fThrowRayLength)) * mfThrowImpulse;
+			fFwdForce = cMath_Max(fFwdForce, 5.0f);
+			
+			/////////////////////
+			// Add impulse and setup prop/bodies			
+			for (int i=0; i<pThrownProp.GetBodyNum(); ++i)
+			{
+				iPhysicsBody@ pBody = pThrownProp.GetBody(i);	
+				
+				cVector3f vThrowDir = cMath_Vector3Normalize(vTargetPos - pBody.GetWorldPosition());
+			
+				cVector3f vThrowImpulse = vThrowDir * fFwdForce + cVector3f_Up * fUpForce;
+				cVector3f vTorque = cMath_Vector3ClampLength(cMath_RandomSphereSurfacePoint(1.f), 0.5f, 1.f);
+				
+				pBody.SetThrownByPlayer(true);
+				pBody.AddImpulse(vThrowImpulse);
+				pBody.AddTorque(vTorque);
+				
+				if (bDeactivateCollision) 
+				{
+					pBody.SetCollide(false);
+					pBody.SetCollideCharacter(false);
+				}
+			}
+			
+			pThrownProp.EnableBodyCollisionCallback();
+			pThrownProp.SetStaticPhysics(false);
+			pThrownProp.SetAllowBreakCloseToCreation(true);
+			
+			//////////////////////
+			// Special flags
+			if (mBaseObj.GetId() == ePlayerState_Custom_UsingMolotovCocktail)
+			{
+				pThrownProp.SetVarBool("IsMolotovCocktail", true);
+			}
+			
+			if (mBaseObj.GetId() == ePlayerState_Custom_UsingGasGrenade)
+			{
+				pThrownProp.SetVarBool("IsGasGrenade", true);
+			}
+			
+			if (mBaseObj.GetId() == ePlayerState_Custom_UsingGrenade)
+			{
+				Player_AddAimAssistTarget(pThrownProp.GetID());
+			}
+			
+			//////////////////////
+			// Callback
+			tString sCallback = "void OnThrowItem(const tString &in asEntity)";
+			if (pMap.ScriptMethodExists(sCallback) && 
+				pMap.ScriptPrepare(sCallback))
+			{
+				tString sProp = pThrownProp.GetName();
+				pMap.SetArgString(0, sProp);
+				pMap.ScriptExecute();
+			}
+			
+			//////////////
+			// rumble
+			Effect_Rumble_Start(0.2, 0.2);
+			
+			//////////////////////
+			// Leave state
+			mbLeaveState = true;
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet@ apSet, iFontData@ apFont, float afStartY)
+	{			
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	float mfThrowDelay;
+	
+	float mfThrowableMinPitch;
+	float mfThrowableMaxPitch;
+	float mfThrowablePitchFadeTime;
+	float mfMaxThrowDelay = 0;
+	float mfThrowImpulse = gfUseThrowable_DefaultThrowImpulse;
+
+	tString msThrowAnim_L;
+	tString msThrowAnim_R;
+	tString msThrowAnim_Item;
+	tString msThrowAnim_Lighter;
+	tString msThrowAnim_Head;
+	
+	tString msThrowEnt;
+	bool mbUseQualitySetting = false;
+	
+	bool mbUsesLighter = false;
+		
+	//------------------------------------------------------------
+}

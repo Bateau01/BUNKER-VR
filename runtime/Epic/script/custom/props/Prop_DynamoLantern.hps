@@ -1,0 +1,1313 @@
+#include "custom/props/Prop_Pickup.hps"
+#include "custom/helpers/helper_player_custom.hps"
+#include "helpers/helper_player.hps"
+#include "helpers/helper_modules.hps"
+#include "custom/helpers/helper_modules_custom.hps"
+#include "helpers/helper_game.hps"
+
+//------------------------------------------------------------
+
+const float gfDynamoLantern_DefaultChargeDecreaseRate = (1.f / 40.f);
+const float gfDynamoLantern_FirstChargeAdd = 0.35f;
+const float gfDynamoLantern_ChargeAdd = 0.7f;
+const float gfDynamoLantern_ChargeSoundEventRadius = 15.f;
+
+const float gfDynamoLantern_EffectsOffThreshold = 0.3f;
+
+const float gfDynamoLantern_MechanismDeacc = 2.22f;
+const float[] gfDynamoLantern_MaxMechanismSpeed = { 20.f, 18.f, 16.f };
+const float [] gfDynamoLantern_ChargeSoundDurations = { 2.1f, 2.5f, 4.75f };
+
+const float gfDynamoLantern_MinFlickerTimeStart = 0.1f;
+const float gfDynamoLantern_MaxFlickerTimeStart = 0.2f;
+const float gfDynamoLantern_MinFlickerTimeEnd = 0.5f;
+const float gfDynamoLantern_MaxFlickerTimeEnd = 3.f;
+
+const tString gsDynamoLantern_LoopSound = "player/tools/magnetlampe/lamp_loop";
+const tString gsDynamoLantern_LampOnSound = "player/tools/magnetlampe/lamp_on";
+const tString gsDynamoLantern_LampOffSound = "player/tools/magnetlampe/lamp_loop_end";
+
+const tString[] gvDynamoLantern_ChargeSounds = { "player/tools/magnetlampe/lamp_charge_soft",
+												 "player/tools/magnetlampe/lamp_charge_med",
+												 "player/tools/magnetlampe/lamp_charge_hard" };
+
+const tString gsDynamoLantern_IdleAnim = "magnetlampe_idle";
+const tString gsDynamiLantern_SpinnerBone = "j_magnet";
+const tString gsDynamiLantern_CogBone_A = "j_cog_1";
+const tString gsDynamiLantern_CogBone_B = "j_cog_2";
+
+//------------------------------------------------------------
+
+class cScrPropDynamoLantern : cScrPropPickup
+{			
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRChargingCord = false;
+    [nosave] uint mlBunkerVRChargeProbeCount = 0;
+    // R87 read-only: physical cord strokes that ran the native charge (fixture histories).
+    [nosave] uint mlBunkerVRCordCharges = 0;
+    void _Global_BunkerVRCordCharges(){cScript_SetGlobalReturnFloat(float(mlBunkerVRCordCharges));}
+    [nosave] bool mbBunkerVRChestMode = false;
+    [nosave] bool mbBunkerVRCordInHand=false,mbBunkerVRCordCanGrip=false,mbBunkerVRCordChargeEvent=false;
+    // R88l (audit: holstering and drawing dipped the light to 0, faded it back in at 1.5/s and replayed
+    // lamp_on): a VR hand-over keeps the outgoing entity's brightness (mfEffectT, saved by its native
+    // put-away into the map-transfer state) and starts the dynamo loop without the lamp_on clip. Charge,
+    // the elapsed-time drain (_Global_OnItemTakenOut) and native dimming are untouched.
+    [nosave] bool mbBunkerVRKeepLitChecked = false;
+    void BunkerVRKeepLit(float afEffect)
+    {
+        mfEffectT = cMath_Clamp(afEffect, 0.f, 1.f);
+        float shown = cMath_Easing(eEasing_SineOut, mfEffectT);
+        mBaseObj.SetEffectBaseColor(shown);
+        mBaseObj.SetEffectsActive(shown > 0.f, false);
+        cBillboard@ blur = cLux_ID_Billboard(m_idBillboardBlur);
+        if (blur !is null) blur.SetColor(cColor(1.f, 1.f, 1.f, cMath_Clamp((shown - 0.4f) / (1.f - 0.4f), 0.f, 1.f)));
+        // UpdateSound starts loop + Sound_DynamoLampOn only while no loop exists.
+        if (mfCharge > gfDynamoLantern_EffectsOffThreshold && cLux_ID_SoundEntity(m_idDynamoSound) is null)
+        {
+            cSoundEntity@ loop = mBaseObj.PlaySound("Sound_DynamoLanternLoop", gsDynamoLantern_LoopSound, true, true);
+            if (loop !is null) m_idDynamoSound = loop.GetID();
+        }
+    }
+    // The hand entity of a chest draw (or any equip of the chest lantern, chest_lantern BunkerVRBeforeChestEquip)
+    // takes the token on its first update, before UpdateLight/UpdateSound run.
+    void BunkerVRApplyKeepLit()
+    {
+        if (mbBunkerVRKeepLitChecked) return;
+        mbBunkerVRKeepLitChecked = true;
+        if (mbBunkerVRChestMode || !BunkerVROwnsLantern()) return;
+        uint64 epoch = cLux_VR_GetEpoch();
+        int age = int(cSystem_GetApplicationTime() & 0x7fffffff) - cScript_GetGlobalVarInt("BVR_LanternKeepLitMs");
+        if (epoch == 0 || cScript_GetGlobalVarInt("BVR_LanternKeepLitEpoch") != int(epoch & 0x7fffffff) || age < 0 || age > 1000) return;
+        cScript_SetGlobalVarInt("BVR_LanternKeepLitEpoch", 0);
+        float charge = 0.f, previous = 0.f, effect = 0.f; int stamp = 0;
+        MapTransfer_LoadState_DynamoLantern(charge, previous, effect, stamp);
+        BunkerVRKeepLit(effect);
+    }
+    // R88l: the outgoing entity of a hand-over cuts its loop (10/s, 0.1 s) instead of the destruction fade
+    // (FadeOut(0.7f) is a speed: ~1.4 s of a doubled loop under the incoming one).
+    void _Global_BunkerVRHandOffLoop()
+    {
+        cSoundEntity@ loop = cLux_ID_SoundEntity(m_idDynamoSound);
+        if (loop !is null && loop.IsFadingOut() == false) loop.FadeOut(10.f);
+        m_idDynamoSound = tID_Invalid;
+    }
+    void BunkerVRPublishCordHint(float dt)
+    {
+        BunkerVRApplyKeepLit();   // R88l: runs first in OnUpdate (weapon_pose_patches inserts this call there)
+        if(!BunkerVROwnsLantern() || mbBunkerVRChestMode)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null)return;
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        bool charged=mbBunkerVRCordChargeEvent;
+        mbBunkerVRCordChargeEvent=false;
+        if(handler is null)return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        handler.BunkerVRHintRigidPart(dt,cLux_GetCurrentMap(),epoch,cLux_VR_LanternSide(epoch),"lantern_cord",mesh.GetID(),"lantern_ring",
+            mbBunkerVRCordCanGrip && (mfCharge<.5f || mbBunkerVRCordInHand) && !charged,mbBunkerVRCordInHand,charged);
+    }
+    void _Global_BunkerVRChestProbe()
+    {
+        if (!cLux_VR_RoundSaveProbe() || !mbBunkerVRChestMode) return;
+        cMatrixf slot = cScript_GetGlobalArgMatrix(0);
+        iLight@ light = cLux_ID_Light(m_idSpotlights[0]);
+        bool ok = light !is null && BunkerVROwnsLantern();
+        if (light !is null)
+        {
+            cMatrixf actual = light.GetWorldMatrix();
+            ok = (actual.GetForward()-slot.GetForward()).Length() < .0001f &&
+                 (actual.GetUp()-slot.GetUp()).Length() < .0001f && ok;
+        }
+        float before = mfCharge;
+        mfStopChargeDecreaseCount = 0.f;
+        OnUpdate(.2f);
+        ok = mfCharge < before && mfCharge > before-.1f && ok;
+        _Global_BunkerVRChestSave();
+        float charge, previous, effect; int stamp;
+        MapTransfer_LoadState_DynamoLantern(charge,previous,effect,stamp);
+        ok = cMath_Abs(charge-mfCharge) < .00001f && ok;
+        cScript_SetGlobalReturnBool(ok);
+    }
+    void _Global_BunkerVRChestEnter()
+    {
+        mbBunkerVRChestMode = true;
+        mbBunkerVRKeepLitChecked = true;
+        // R88l: a chest stow (chest_lantern BunkerVRSpawnChest sets BVR_LanternKeepLit) keeps the hand's brightness.
+        bool keep = cScript_GetGlobalVarBool("BVR_LanternKeepLit");
+        float charge = 0.f, previous = 0.f, effect = 0.f; int stamp = 0;
+        MapTransfer_LoadState_DynamoLantern(charge, previous, effect, stamp);
+        _Global_OnItemTakenOut();
+        if (keep) BunkerVRKeepLit(effect);
+        BunkerVRRestoreLightAim();
+    }
+    void _Global_BunkerVRChestPose()
+    {
+        if (!mbBunkerVRChestMode) return;
+        cMatrixf slot = cScript_GetGlobalArgMatrix(0);
+        cMatrixf light = m_mtxSpotlights[0]; light.SetTranslation(cVector3f(0.f));
+        cMatrixf pose = cMath_MatrixMul(slot,cMath_MatrixInverse(light));
+        mBaseObj.SetMatrix(pose);
+        // R13: the chest lantern follows the tracking origin at render.
+        if (mBaseObj.GetMeshEntity() !is null) cLux_VR_LatchDisplay(cLux_VR_GetEpoch(),2,mBaseObj.GetMeshEntity().GetID());
+        BunkerVRRestoreLightAim();
+    }
+    // R87 read-only: the chest-holster local frame of _Global_BunkerVRChestPose
+    // (inverse authored spotlight orientation) for the deposit guide, in
+    // global arg matrix 1 (item_guides BunkerVRChestGuideLocal). Changes nothing.
+    void _Global_BunkerVRChestGuideLocal()
+    {
+        cMatrixf light = m_mtxSpotlights[0]; light.SetTranslation(cVector3f(0.f));
+        cScript_SetGlobalArgMatrix(1,cMath_MatrixInverse(light));
+    }
+    void _Global_BunkerVRChestSave()
+    {
+        if (!mbBunkerVRChestMode) return;
+        mlPutAwayTimeStamp = MapTransfer_GetTimeStamp();
+        Save();
+    }
+    bool BunkerVROwnsLantern()
+    {
+        return mbBunkerVRChestMode || (cLux_VR_MotionControlsActive() && Item_GetHeldType(eItemHandlerHand_Left) == "DynamoLantern" &&
+            Item_GetHeldEntity(eItemHandlerHand_Left) == mBaseObj.GetName());
+    }
+    // R88l (audit: cMath_RandRectl(0,2) per pull): native GetRandomChargeAnimId's shuffle bag of the three pull
+    // clips {0,1,2}, so each bag of three pulls has exactly one lamp_short (clip 2). Kept in a global variable
+    // (bits = clips left) so it survives the lantern entity being replaced by draws and holstering, as the
+    // native state member does.
+    int BunkerVRNextPullClip()
+    {
+        int bag = cScript_GetGlobalVarInt("BVR_LampPullBag") & 7;
+        if (bag == 0) bag = 7;
+        int left = ((bag & 1) != 0 ? 1 : 0) + ((bag & 2) != 0 ? 1 : 0) + ((bag & 4) != 0 ? 1 : 0);
+        int pick = cMath_RandRectl(0, left - 1), clip = 0;
+        for (int i = 0; i < 3; ++i)
+        {
+            int bit = i == 0 ? 1 : (i == 1 ? 2 : 4);
+            if ((bag & bit) == 0) continue;
+            if (pick == 0) { clip = i; bag -= bit; break; }
+            --pick;
+        }
+        cScript_SetGlobalVarInt("BVR_LampPullBag", bag);
+        return clip;
+    }
+    // R88l (audit: the gun-held start/end rattles never played): native GetStateAnims picks the gun variants
+    // while a Gun is held; player_magnetlampe_chargeup_gun_start_rarm plays weapons/revolver/rattle/lamp_start
+    // at t 0 (the intro, before the first pull) and ..._gun_end_rarm lamp_end at t 0 (the outro). The VR charge
+    // session is the cord in hand: taking the ring plays the start, letting it go plays the end.
+    [nosave] bool mbBunkerVRCordWasInHand = false;
+    void BunkerVRCordSessionRattle(bool abInHand)
+    {
+        if (abInHand == mbBunkerVRCordWasInHand) return;
+        mbBunkerVRCordWasInHand = abInHand;
+        if (Item_GetHeldType(eItemHandlerHand_Right) != "Gun") return;
+        Sound_CreateAtEntity(abInHand ? "BunkerVR_LampRattleStart" : "BunkerVR_LampRattleEnd",
+            abInHand ? "weapons/revolver/rattle/lamp_start" : "weapons/revolver/rattle/lamp_end", "player");
+    }
+    void BunkerVRChargeCord()
+    {
+        if (!BunkerVROwnsLantern() || !cLux_VR_InteractionEnabled()) return;
+        mbBunkerVRChargingCord = true;
+        // R88i (audit: each VR pull lacked Henri's arm foley): native PlayerState_UsingLantern picks one of three
+        // pull clips at random (GetRandomChargeAnimId): pulls 1-2 play player/foley/default/lamp_long, pull 3
+        // lamp_short, and the gun-held variants add weapons/revolver/rattle/lamp_charge (player_bunker.ent t 0).
+        int pullClip = BunkerVRNextPullClip();
+        Sound_CreateAtEntity("BunkerVR_LampPull", pullClip < 2 ? "player/foley/default/lamp_long" : "player/foley/default/lamp_short", "player");
+        if (Item_GetHeldType(eItemHandlerHand_Right) == "Gun")
+            Sound_CreateAtEntity("BunkerVR_LampPullRattle", "weapons/revolver/rattle/lamp_charge", "player");
+        _Global_Charge();
+        // R88l (audit: the tutorial HintDynamoLantern reappeared on every draw): native PlayerState_UsingLantern
+        // OnEnterState (:116-121) stops it if showing and marks both entries given on its first charge-state
+        // entry; a VR cord charge never enters that state, so the first VR charge does the same.
+        tString shownHint = Hint_GetCurrentEntry();
+        if (shownHint == "HintDynamoLantern" || shownHint == "HintDynamoLantern_Toggle") Hint_StopHint();
+        Hint_AddAsGiven("Hints", "HintDynamoLantern");
+        Hint_AddAsGiven("Hints", "HintDynamoLantern_Toggle");
+        ++mlBunkerVRCordCharges;
+        if(cLux_VR_RoundSaveProbe())++mlBunkerVRChargeProbeCount;
+        mbBunkerVRChargingCord = false;
+        Save();
+        cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1 - cLux_VR_LanternSide(cLux_VR_GetEpoch()), 2);
+    }
+    void BunkerVRUpdateCord(cMeshEntity@ mesh)
+    {
+        if (mesh is null) return;
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        array<tString> names = {"j_string_base","j_string_1","j_string_2","j_string_3","j_string_end","j_string_ring"};
+        cBoneState@ base = mesh.GetBoneStateFromName(names[0]);
+        cNode3D@ parent = base is null ? null : base.GetParent();
+        if (parent is null) return;
+        uint64 epoch = cLux_VR_GetEpoch();
+        // Batch D-b: the cord is pulled by the hand not holding the lantern.
+        uint cordHand = 1 - cLux_VR_LanternSide(epoch);
+        // R23 (user 2026-11-13): a hand keeping a sticky item (revolver, shotgun,
+        // pocket watch, lighter, canister, torch) may also take the ripcord.
+        // R88l (audit: "cordHand == 0 ||" let a left cord hand skip the right-slot test, and refused a free
+        // right hand when the right-slot item was in the left one): the hand that actually shows the native
+        // right-slot item (R38 A1 VR_ItemSide; a gun's physical hand, unknown = right) is the occupied one.
+        tString rightType = Item_GetHeldType(eItemHandlerHand_Right);
+        uint rightSlotHand = 2;
+        if (rightType != "")
+        {
+            rightSlotHand = cLux_VR_ItemSide(epoch);
+            if (rightType == "Gun" || rightType == "Shotgun")
+            {
+                uint gunHand = cLux_VR_GunPhysicalHand(epoch, rightType == "Gun" ? 0 : 1);
+                rightSlotHand = gunHand < 2 ? gunHand : 1;
+            }
+            if (rightSlotHand > 1) rightSlotHand = 1;
+        }
+        bool free = !mbBunkerVRChestMode && (cLux_VR_StickyHolding(epoch,cordHand) ||
+            (cLux_VR_HeldGripTicket(epoch,cordHand) == 0 && rightSlotHand != cordHand));
+        uint action = cLux_VR_UpdateLanternCord(epoch,mBaseObj.GetID(),free,mBaseObj.GetMatrix(),parent.GetWorldMatrix());
+        mbBunkerVRCordCanGrip=free;
+        mbBunkerVRCordInHand=(action&1)!=0;
+        BunkerVRCordSessionRattle(mbBunkerVRCordInHand);
+        for (uint i=0;i<names.length();++i)
+        {
+            cBoneState@ bone = mesh.GetBoneStateFromName(names[i]);cMatrixf local = cMatrixf_Identity;
+            if (bone !is null && cLux_VR_LanternCordBone(epoch,mBaseObj.GetID(),i,local)) bone.SetMatrix(local);
+        }
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        if ((action & 2) != 0)
+        {
+            BunkerVRChargeCord();
+            mbBunkerVRCordChargeEvent=true;
+        }
+    }
+    void BunkerVRRestoreLightAim()
+    {
+        mfSpotlightCameraAlignmentWeight = 0.f;
+        for (uint i=0;i<m_idSpotlights.length();++i)
+        {
+            iLight@ light = cLux_ID_Light(m_idSpotlights[i]);
+            if (light !is null) light.SetMatrix(m_mtxSpotlights[i]);
+        }
+    }
+    void _Global_BunkerVRLanternProbe()
+    {
+        if (!cLux_VR_RoundSaveProbe() || mBaseObj.GetName() != "BunkerVR_LanternFixture_" + cLux_VR_GetEpoch()) return;
+        bool ok = BunkerVROwnsLantern();
+        uint mask = ok ? 1 : 0; float error = 0.f;
+        cMatrixf original = mBaseObj.GetMatrix();
+        cMatrixf controllerPose = cMatrixf_Identity;
+        bool poseOK = cLux_VR_LanternPose(cLux_VR_GetEpoch(), controllerPose) != 0;
+        if (poseOK) mask |= 2;
+        ok = poseOK && ok;
+        if (mBaseObj.GetLightFromName("SpotLight_1") !is null) mask |= 4;
+        if (mBaseObj.GetLightFromName("Spotlight_noshadows") !is null) mask |= 8;
+        if (mBaseObj.GetLightFromName("SpotLight_noshadows") !is null) mask |= 16;
+        if (cLux_ID_Light(m_idSpotlights[0]) !is null) mask |= 32;
+        if (cLux_ID_Light(m_idSpotlights[1]) !is null) mask |= 64;
+        bool beamOK=BunkerVRLanternBeamProbe();
+        for (uint sample=0;sample<8;++sample)
+        {
+            cMatrixf pose = cMath_MatrixMul(controllerPose,cMath_MatrixRotateXYZ(cVector3f(.3f*sample,-.4f*sample,.2f*sample)));
+            mBaseObj.SetMatrix(pose);
+            mfSpotlightCameraAlignmentWeight = 1.f;
+            OnAfterAnimationUpdate(mBaseObj.GetMeshEntity(), .02f);
+            ok = mfSpotlightCameraAlignmentWeight == 0.f && ok;
+            for (uint i=0;i<m_idSpotlights.length();++i)
+            {
+                iLight@ light = cLux_ID_Light(m_idSpotlights[i]);
+                if (light is null) { ok = false; continue; }
+                cMatrixf actual = light.GetLocalMatrix();
+                error = cMath_Max(error,(actual.GetTranslation()-m_mtxSpotlights[i].GetTranslation()).Length());
+                error = cMath_Max(error,(actual.GetForward()-m_mtxSpotlights[i].GetForward()).Length());
+                ok = (actual.GetTranslation()-m_mtxSpotlights[i].GetTranslation()).Length() < .00002f &&
+                    (actual.GetRight()-m_mtxSpotlights[i].GetRight()).Length() < .00002f &&
+                    (actual.GetUp()-m_mtxSpotlights[i].GetUp()).Length() < .00002f &&
+                    (actual.GetForward()-m_mtxSpotlights[i].GetForward()).Length() < .00002f && ok;
+            }
+        }
+        mBaseObj.SetMatrix(original);
+        OnAfterAnimationUpdate(mBaseObj.GetMeshEntity(), 0.f);
+        float savedCharge = 0.f, savedPrevious = 0.f, savedEffect = 0.f; int savedStamp = 0;
+        MapTransfer_LoadState_DynamoLantern(savedCharge,savedPrevious,savedEffect,savedStamp);
+        mfCharge = 0.f;
+        _Global_Charge(); ok = mfCharge == 0.f && ok; // Desktop event cannot double-charge.
+        cMeshEntity@ mesh = mBaseObj.GetMeshEntity();
+        cVector3f origin = mesh.GetBoneStateFromName("j_string_base").GetWorldMatrix().GetTranslation();
+        // Visible skin loop centre, measured from native ring-weighted vertices.
+        // Bone world matrices retain .01 scale, so this local offset is cm.
+        const cVector3f loopCenterLocal(0.f,-1.236222f,0.f);
+        cVector3f rest = cMath_MatrixMul(mesh.GetBoneStateFromName("j_string_ring").GetWorldMatrix(),loopCenterLocal);
+        cVector3f direction = (rest-origin) / (rest-origin).Length();
+        ok = cLux_VR_CordInputPoint(0.f,rest) && ok; OnAfterAnimationUpdate(mesh,0.f);
+        ok = cLux_VR_CordInputPoint(1.f,rest) && ok; OnAfterAnimationUpdate(mesh,0.f);
+        uint startCharges = mlBunkerVRChargeProbeCount;
+        float maxCenterError=0.f,maxBoneOffset=0.f;
+        for (uint pull=0;pull<32;++pull)
+        {
+            for (uint step=0;step<15;++step)
+            {
+                cVector3f target = origin+direction*(.08f+.02f*step);
+                ok = cLux_VR_CordInputPoint(1.f,target) && ok; OnAfterAnimationUpdate(mesh,0.f);
+                cMatrixf ringMatrix=mesh.GetBoneStateFromName("j_string_ring").GetWorldMatrix();
+                cVector3f actual = cMath_MatrixMul(ringMatrix,loopCenterLocal);
+                maxCenterError=cMath_Max(maxCenterError,(actual-target).Length());
+                maxBoneOffset=cMath_Max(maxBoneOffset,(ringMatrix.GetTranslation()-target).Length());
+                ok = (actual-target).Length() < .0001f && ok;
+            }
+            float charge = mfCharge;
+            for (uint repeat=0;repeat<4;++repeat)
+            { ok = cLux_VR_CordInputPoint(1.f,origin+direction*.36f) && ok; OnAfterAnimationUpdate(mesh,0.f); }
+            ok = mfCharge == charge && ok;
+            ok = mlBunkerVRChargeProbeCount == startCharges+pull+1 && ok;
+            if (pull == 0) ok = cMath_Abs(mfCharge-gfDynamoLantern_FirstChargeAdd) < .00001f && ok;
+            for (int step=13;step>=0;--step)
+            { ok = cLux_VR_CordInputPoint(1.f,origin+direction*(.08f+.02f*step)) && ok; OnAfterAnimationUpdate(mesh,0.f); }
+        }
+        ok = mfCharge == 1.f && ok;
+        LogNewLine("BUNKER_VR_LANTERN_LOOP_TARGET centerError="+maxCenterError+" boneOffset="+maxBoneOffset);
+        LogNewLine("BUNKER_VR_LANTERN_CONTINUOUS_GRIP "+(ok && mlBunkerVRChargeProbeCount==startCharges+32));
+        // Lost lantern-hand tracking must not resume an old pinched stroke.
+        mfCharge = 0.f;
+        ok = cLux_VR_CordInputPoint(0.f,rest) && ok; OnAfterAnimationUpdate(mesh,0.f);
+        ok = cLux_VR_CordInputPoint(1.f,rest) && ok; OnAfterAnimationUpdate(mesh,0.f);
+        for(uint step=0;step<5;++step)
+        { ok = cLux_VR_CordInputPoint(1.f,origin+direction*(.08f+.02f*step)) && ok; OnAfterAnimationUpdate(mesh,0.f); }
+        ok = cLux_VR_PinInputTrackingLoss() && ok; OnAfterAnimationUpdate(mesh,0.f);
+        ok = cLux_VR_RoundInputSample(0.f,false) && ok;
+        for(uint step=0;step<15;++step)
+        { ok = cLux_VR_CordInputPoint(1.f,origin+direction*(.08f+.02f*step)) && ok; OnAfterAnimationUpdate(mesh,0.f); }
+        bool rejected = mfCharge == 0.f;
+        ok = cLux_VR_CordInputPoint(0.f,rest) && ok; OnAfterAnimationUpdate(mesh,0.f);
+        ok = cLux_VR_CordInputPoint(1.f,rest) && ok; OnAfterAnimationUpdate(mesh,0.f);
+        for(uint step=0;step<15;++step)
+        { ok = cLux_VR_CordInputPoint(1.f,origin+direction*(.08f+.02f*step)) && ok; OnAfterAnimationUpdate(mesh,0.f); }
+        bool recovered = cMath_Abs(mfCharge-gfDynamoLantern_FirstChargeAdd)<.00001f;
+        LogNewLine("BUNKER_VR_LANTERN_TRACKING_RECOVERY "+(rejected && recovered));
+        ok = rejected && recovered && ok;
+        MapTransfer_SaveState_DynamoLantern(savedCharge,savedPrevious,savedEffect,savedStamp);
+        cLux_VR_ReportLanternDetails(mask,error);
+        cScript_SetGlobalReturnBool(ok && beamOK);
+    }
+    // The flat game assumes flashlight and camera share a direction. VR does
+    // not: use the same visible spotlight for both AI beam and occlusion.
+    bool BunkerVRLanternBeam(cLightSpot@ spot, const cVector3f &in offset,
+        cVector3f &out origin, cVector3f &out direction)
+    {
+        if(spot is null || !BunkerVROwnsLantern())return false;
+        cMatrixf world=spot.GetWorldMatrix();
+        origin=world.GetTranslation();world.SetTranslation(cVector3f(0.f));
+        cVector3f local=cMath_MatrixMul(cMath_MatrixRotateZXY(offset),cVector3f(0.f,0.f,-1.f));
+        direction=cMath_MatrixMul(world,local);
+        float length=direction.Length();
+        if(length<.00001f)return false;
+        direction=direction/length;
+        return true;
+    }
+    bool BunkerVRLanternTargetVisible(cLightSpot@ spot,iLuxEntity@ target)
+    {
+        if(target is null)return false;
+        cVector3f origin,direction;
+        if(!BunkerVRLanternBeam(spot,cVector3f(0.f),origin,direction))return false;
+        // Native140187590 checks target.GetPosition with a0.05m forward
+        // inset, ignores that target in LOS, and tests dynamic occluders too.
+        // Caller has already applied the spotlight's actual frustum.
+        return cLux_CheckLineOfSight(target.GetPosition()-direction*.05f,origin,false,false,target);
+    }
+    bool BunkerVRLanternBeamProbe()
+    {
+        if(!cLux_VR_RoundSaveProbe())return false;
+        cLightSpot@ spot=cast<cLightSpot>(cLux_ID_Light(m_idSpotlights[0]));
+        iPhysicsWorld@ world=mBaseObj.GetMap().GetPhysicsWorld();
+        if(spot is null || world is null)return false;
+        cVector3f minimum=world.GetWorldSizeMin(),maximum=world.GetWorldSizeMax();
+        cVector3f center=(minimum+maximum)*.5f;
+        LogNewLine("BUNKER_VR_LANTERN_WORLD_BOUNDS min="+minimum.x+","+minimum.y+","+minimum.z+" max="+maximum.x+","+maximum.y+","+maximum.z);
+        iCollideShape@ shape=world.CreateBoxShape(cVector3f(.4f),cMatrixf_Identity);
+        if(shape is null)return false;
+        iPhysicsBody@ blocker=world.CreateBody("BunkerVR_LanternAimBlocker",shape,0.f);
+        if(blocker is null)return false;
+        cMatrixf original=mBaseObj.GetMatrix();bool chest=mbBunkerVRChestMode;
+        bool ok=true;
+        for(uint mode=0;mode<2;++mode)
+        {
+            mbBunkerVRChestMode=mode==1;
+            for(uint sample=0;sample<8;++sample)
+            {
+                cMatrixf pose=cMath_MatrixRotateXYZ(cVector3f(.3f*sample,-.4f*sample,.2f*sample));
+                pose.SetTranslation(center);mBaseObj.SetMatrix(pose);
+                BunkerVRRestoreLightAim();
+                cVector3f origin,dir;
+                bool valid=BunkerVRLanternBeam(spot,cVector3f(0.f),origin,dir);
+                cMatrixf actual=spot.GetWorldMatrix();
+                cVector3f front=cMath_MatrixMul(actual,cVector3f(0.f,0.f,-1.f))-actual.GetTranslation();
+                front=front/front.Length();
+                ok=valid && (origin-actual.GetTranslation()).Length()<.00001f && (dir-front).Length()<.00001f && ok;
+                cMatrixf wall=cMath_MatrixTranslate(origin+dir*2.f);
+                blocker.SetMatrix(wall);blocker.SetActive(true);
+                float distance; cVector3f normal;
+                iPhysicsBody@ hit=cLux_GetClosestBody(origin,dir,4.f,distance,normal);
+                bool ray=hit !is null && hit is blocker && distance>1.5f && distance<2.f;
+                bool blocked=!cLux_CheckLineOfSight(origin+dir*4.f,origin,false,false,null);
+                blocker.SetActive(false);
+                bool clear=cLux_CheckLineOfSight(origin+dir*4.f,origin,false,false,null);
+                cVector3f offOrigin,offDir;
+                bool offsetOK=BunkerVRLanternBeam(spot,cVector3f(.1f,0.f,0.f),offOrigin,offDir) &&
+                    (offOrigin-origin).Length()<.00001f && (offDir-dir).Length()>.09f && (offDir-dir).Length()<.11f;
+                LogNewLine("BUNKER_VR_LANTERN_BEAM_SAMPLE mode="+mode+" sample="+sample+" valid="+valid+" ray="+ray+" blocked="+blocked+" clear="+clear+" offset="+offsetOK+" distance="+distance+" pose="+ok+" collide="+blocker.GetCollide());
+                ok=ray && blocked && clear && offsetOK && ok;
+            }
+        }
+        world.DestroyBody(blocker);
+        mbBunkerVRChestMode=chest;mBaseObj.SetMatrix(original);BunkerVRRestoreLightAim();
+        LogNewLine("BUNKER_VR_LANTERN_BEAM_NATIVE "+ok);
+        return ok;
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// INIT
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		mBaseObj.SetAnimationCallbackActive(true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld@ apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		cScrPropPickup::SetupAfterLoad(apWorld, apVars, apInstanceVars);		
+		
+		//////////////////
+		// Setup effects
+		iLight@ pLightA = mBaseObj.GetLightFromName("Light_Flicker_1");
+		iLight@ pLightB = mBaseObj.GetLightFromName("Light_Flicker_2");
+		iLight@ pSpotA = mBaseObj.GetLightFromName("SpotLight_1");
+		iLight@ pSpotB = mBaseObj.GetLightFromName("Spotlight_noshadows");
+#if BUNKER_VR
+        // The shipped hand entity uses SpotLight_noshadows. The original
+        // lookup differs in case and leaves BOTH cached spotlights unset.
+        if (pSpotB is null) @pSpotB = mBaseObj.GetLightFromName("SpotLight_noshadows");
+#endif
+		cBillboard@ pBillboard = mBaseObj.GetBillboardFromName("billboard_spinning_blur");
+		
+		if (pLightA !is null && pLightB !is null)
+		{
+			m_idFlickerLights[0] = pLightA.GetID();
+			m_idFlickerLights[1] = pLightB.GetID();
+		}
+		
+		if (pSpotA !is null && pSpotB !is null)
+		{
+			m_idSpotlights[0] = pSpotA.GetID();
+			m_idSpotlights[1] = pSpotB.GetID();
+			m_mtxSpotlights[0] = pSpotA.GetLocalMatrix();
+			m_mtxSpotlights[1] = pSpotB.GetLocalMatrix();			
+		}		
+		
+		if (pBillboard !is null)
+		{
+			m_idBillboardBlur = pBillboard.GetID();
+		}
+		
+		mBaseObj.SetEffectsActive(false, false);
+		
+		//////////////////
+		// Play anim
+		mBaseObj.PlayAnimation(gsDynamoLantern_IdleAnim, 0.f, true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction() override
+	{
+		cSoundEntity@ pLoop = cLux_ID_SoundEntity(m_idDynamoSound);
+		if (pLoop !is null && pLoop.IsFadingOut() == false)
+		{
+			pLoop.FadeOut(0.7f);
+		}
+		
+		cScrPropPickup::BeforeEntityDestruction();
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// GLOBAL
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void _Global_OnMapLeave()
+	{
+		Save();
+		m_idDynamoSound = tID_Invalid;
+	}
+
+	//------------------------------------------------------------
+
+	void _Global_OnMapEnter()
+	{
+		Load();
+		m_idDynamoSound = tID_Invalid;
+	}
+
+	//------------------------------------------------------------
+	
+	void Save()
+	{
+		MapTransfer_SaveState_DynamoLantern(mfCharge, mfPrevCharge, mfEffectT, mlPutAwayTimeStamp);
+	}
+
+	//------------------------------------------------------------
+	
+	void Load()
+	{
+		MapTransfer_LoadState_DynamoLantern(mfCharge, mfPrevCharge, mfEffectT, mlPutAwayTimeStamp);
+	}
+
+	//------------------------------------------------------------
+	
+	void _Global_CopyFromItemEntity() override
+	{
+		cScrPropPickup::_Global_CopyFromItemEntity();		
+		tString sSource = cScript_GetGlobalArgString(0);
+		
+		cScript_SetGlobalArgFloat(0, mfCharge);
+		cScript_SetGlobalArgFloat(1, mfPrevCharge);
+		cScript_SetGlobalArgFloat(2, mfEffectT);
+		cScript_SetGlobalArgInt(3, mlPutAwayTimeStamp);
+		cScript_SetGlobalArgFloat(4, mfInsideLightFlickerCount);
+		cScript_SetGlobalArgFloat(5, mfInsideLightFlickerTime);
+		cScript_RunGlobalFunc(sSource, "cScrPropDynamoLantern", "_Global_CopyValues");
+	}
+	
+	//------------------------------------------------------------
+	
+	// Called to transfer values from another of these entities
+	// e.g. when spawning something from the inventory
+	
+	void _Global_CopyValues()
+	{
+		mfCharge = cScript_GetGlobalArgFloat(0);
+		mfPrevCharge = cScript_GetGlobalArgFloat(1);
+		mfEffectT = cScript_GetGlobalArgFloat(2);
+		mlPutAwayTimeStamp = cScript_GetGlobalArgInt(3);
+		mfInsideLightFlickerCount = cScript_GetGlobalArgFloat(4);
+		mfInsideLightFlickerTime = cScript_GetGlobalArgFloat(5);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemTakenOut()
+	{
+		Load();
+		
+		mbIsBeingLowered = false;
+		
+		//////////////
+		// Adjust charge based on time put away
+		float fElapsedTime = 0;
+		
+		if (mlPutAwayTimeStamp != -1)
+			fElapsedTime = MapTransfer_GetTimeElapsed(mlPutAwayTimeStamp);
+		
+		mfCharge -= fElapsedTime * GetChargeDecreaseRate();
+		mfEffectT = 0.f;
+		
+		//////////////
+		// Ignore light
+		for (int i = 0; i < mBaseObj.GetLightNum(); i++)
+		{
+			iLight@ pLight = mBaseObj.GetLight(i);
+			if (pLight.GetName() != "SpotLight_1")
+				Player_IgnoreLightInLightLevel(pLight.GetName());
+		}		
+		
+		//////////////
+		// Not visible in reflections
+		cMeshEntity@ pMeshEnt = mBaseObj.GetMeshEntity();
+		if (pMeshEnt !is null)
+		{
+			pMeshEnt.SetRenderFlagBit(eRenderableFlag_VisibleInReflection, false);
+			pMeshEnt.SetRenderFlagBit(eRenderableFlag_VisibleInNonReflection, true);
+			pMeshEnt.SetRenderFlagBit(eRenderableFlag_ShadowCaster, true);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemStartPutAway()
+	{
+		mbIsBeingLowered = true;
+		
+		//////////////
+		// Stop effects
+		mBaseObj.FadeEffectBaseColor(cColor(0.f), 0.75f);
+		
+		cSoundEntity@ pSound = cLux_ID_SoundEntity(m_idDynamoSound);
+		if (pSound !is null)
+			Sound_Stop(pSound.GetName(), 0.7f);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemPutAway()
+	{
+		mbIsBeingLowered = false;		
+		mlPutAwayTimeStamp = MapTransfer_GetTimeStamp();
+		
+		//////////////
+		// Call player func
+		cScript_RunGlobalFunc("LuxPlayer", "", "_Global_LanternOff");
+		
+		//////////////
+		// Unignore light
+		for (int i = 0; i < mBaseObj.GetLightNum(); i++)
+		{
+			iLight@ pLight = mBaseObj.GetLight(i);
+			if (pLight.GetName() != "SpotLight_1")
+				Player_UnignoreLightInLightLevel(pLight.GetName());
+		}
+		
+		Save();
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanBeHighlighted()
+	{
+		cScript_SetGlobalReturnBool(true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_Charge()
+	{
+#if BUNKER_VR
+        if (BunkerVROwnsLantern() && !mbBunkerVRChargingCord) return;
+#endif
+		//////////////
+		// Add charge
+		float fPrevCharge = mfCharge;
+		float fChargeAdd = mfCharge <= 0.f ? gfDynamoLantern_FirstChargeAdd : gfDynamoLantern_ChargeAdd;
+		mfCharge = cMath_Clamp(mfCharge + fChargeAdd, 0.f, 1.f);
+		
+		mfBurnTime = 0.f;
+		mfStopChargeDecreaseCount = 1.f;
+		
+		//////////////
+		// Play sound
+		int lSoundId = -1;		
+		if (fPrevCharge < 0.2f) 		lSoundId = 0;
+		else if (fPrevCharge < 0.7f) 	lSoundId = 1;
+		else							lSoundId = 2;
+		
+		tString sSoundName = "Sound_DynamoLanternCharge";
+		tString sSound = gvDynamoLantern_ChargeSounds[lSoundId];
+		Sound_CreateAtEntity(sSoundName, sSound, mBaseObj.GetName());
+		
+		/////////////////
+		// Setup effects
+		mfMechanismDeacc[0] = gfDynamoLantern_MechanismDeacc;
+		mfMechanismDeacc[1] = 0.f;
+		mfMechanismDeacc[2] = 0.f;
+		
+		mfChargeSoundTime = gfDynamoLantern_ChargeSoundDurations[lSoundId];
+		
+		mfInsideLightFlickerCount = 0.f;
+		mfInsideLightFlickerTime = cMath_Max(mfChargeSoundTime - 0.5f, 2.5f);
+		
+		//////////////
+		// AI sound event!
+		float fRadiusMul = cMath_Easing(eEasing_QuadOut, float(lSoundId + 1.f) / 3.f);
+		float fRadius = gfDynamoLantern_ChargeSoundEventRadius * fRadiusMul;
+		mBaseObj.GetMap().BroadcastSoundHeardEvent("DynamoLanternCharge", mBaseObj.GetPosition(), fRadius, 2, false, true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCharge()
+	{
+		cScript_SetGlobalReturnFloat(mfCharge);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetAnimationName() override
+	{
+		tString sAnim = "magnetlampe";
+		
+		if (Item_GetHeldEntity(eItemHandlerHand_Left) == mBaseObj.GetName() &&
+			Item_GetHeldState(eItemHandlerHand_Left) == 3 &&
+			cLux_GetPlayer().GetCharacterBody().GetMoveSpeed(eCharDir_Forward) > 3.f &&
+			Player_GetRunning())
+		{
+			sAnim += "_run";
+		}
+		
+		cScript_SetGlobalReturnString(sAnim);
+	}
+	
+	//------------------------------------------------------------
+
+	void _Global_OnHeldItemDrop()
+	{
+		Save();
+	}
+	
+	//------------------------------------------------------------
+	
+	float GetChargeDecreaseRate()
+	{
+		uint lFlashlightDurationLevel = GameDifficulty_GetSettingValueByID_Int(eGameDifficultySetting_FlashlightChargeDuration);
+		if (lFlashlightDurationLevel==0)
+			return gfDynamoLantern_DefaultChargeDecreaseRate * 2.f;
+		else if (lFlashlightDurationLevel==2)
+			return gfDynamoLantern_DefaultChargeDecreaseRate * 0.5f;
+		
+		return gfDynamoLantern_DefaultChargeDecreaseRate;
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// GENERAL
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnUpdate(float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRPublishCordHint(afTimeStep);
+#endif
+		//////////////
+		// Update base
+		cScrPropPickup::OnUpdate(afTimeStep);
+		
+		//////////////
+		// Setup vars
+		cLightSpot@ pSpot = cast<cLightSpot>(mBaseObj.GetLightFromName("SpotLight_1"));
+		if (pSpot is null)
+			return;
+		
+		//////////////
+		// Update shadow casting
+		bool bShadowsActive = cLux_GetUserConfig().GetBool("Graphics", "LanternShadowsActive", true);
+		if(Platform_IsXboxOne() || Platform_IsPS4()) bShadowsActive = false;
+
+		pSpot.SetCastShadows(bShadowsActive);
+
+		//////////////
+		// Update state
+		bool bEffectsActive = mBaseObj.GetEffectsActive();
+
+		if (bEffectsActive == false && mbPrevEffectsActive) 
+			cScript_RunGlobalFunc("LuxPlayer", "", "_Global_LanternOff");
+		else if (bEffectsActive && mbPrevEffectsActive == false)
+			cScript_RunGlobalFunc("LuxPlayer", "", "_Global_LanternOn");
+		
+		mbPrevEffectsActive = bEffectsActive;
+		
+		//////////////
+		// Update charge
+		mfStopChargeDecreaseCount -= afTimeStep;
+		if (mfStopChargeDecreaseCount <= 0.f)
+		{
+			mfStopChargeDecreaseCount = 0.f;
+			
+			mfCharge -= afTimeStep * GetChargeDecreaseRate();
+			
+			if (mfCharge > 0.f)
+				mfBurnTime += afTimeStep;
+			if (mfCharge <= 0.f)
+				mfCharge = 0.f;
+		}		
+		
+		//////////////
+		// Update
+		if (mbIsBeingLowered == false)
+		{
+			UpdateLight(afTimeStep);
+			UpdateSound(afTimeStep);
+			UpdateShineOnAgent(pSpot, afTimeStep);
+			UpdateAgentSeesGobo(pSpot, afTimeStep);
+		}
+		
+		UpdateMechanism(afTimeStep);
+		
+		//////////////
+		// Update prev
+		mfPrevCharge = mfCharge;
+	}
+	
+	//-------------------------------------
+	
+	void UpdateLight(float afTimeStep)
+	{			
+		//////////////
+		// Update flicker
+		float fPrevFlickerDelay = mfFlickerDelay;
+		float fFlickerDelayDecreaseRate = (1.f - mfCharge);
+		mfFlickerDelay -= afTimeStep * fFlickerDelayDecreaseRate;
+				
+		if (mfFlickerDelay <= 0.f)
+		{
+			mfFlickerDelay = 0.f;
+			
+			if (fPrevFlickerDelay > 0.f)
+				mfFlickerCount = cMath_RandRectf(0.05f, 0.1f);
+			
+			mfFlickerCount -= afTimeStep;
+			if (mfFlickerCount <= 0.f)
+			{
+				mfFlickerCount = 0.f;
+				mfFlickerDelay = cMath_RandRectf(0.1f, 1.5f);
+			}
+		}
+
+		//////////////
+		// Update inside flicker		
+		mfInsideLightFlickerCount = cMath_IncreaseTo(mfInsideLightFlickerCount, afTimeStep, mfInsideLightFlickerTime);
+		float fInsideFlickerT = cMath_Easing(eEasing_ExpoIn, mfInsideLightFlickerCount / cMath_Max(mfInsideLightFlickerTime, 0.001f));
+		
+		for (int i = 0; i < m_idFlickerLights.length(); ++i)
+		{
+			iLight@ pLight = cLux_ID_Light(m_idFlickerLights[i]);
+			if (pLight is null) continue;
+			
+			bool bFlickerActive = fInsideFlickerT < 1.f && mfInsideLightFlickerTime >= 0.f;
+			pLight.SetFlickerActive(bFlickerActive);
+			
+			if (bFlickerActive)
+			{
+				float fMinFickerTime = cMath_InterpolateLinear(gfDynamoLantern_MinFlickerTimeStart, gfDynamoLantern_MinFlickerTimeEnd, fInsideFlickerT);
+				float fMaxFlickerTime = cMath_InterpolateLinear(gfDynamoLantern_MaxFlickerTimeStart, gfDynamoLantern_MaxFlickerTimeEnd, fInsideFlickerT);
+				
+				pLight.SetFlickerOnMinLength(fMinFickerTime);
+				pLight.SetFlickerOnMaxLength(fMaxFlickerTime);
+				pLight.SetFlickerOffMinLength(fMinFickerTime * 0.5f);
+				pLight.SetFlickerOffMaxLength(fMaxFlickerTime * 0.5f);
+				pLight.SetFlickerOnFadeMinLength(fMinFickerTime * 0.25f);
+				pLight.SetFlickerOnFadeMaxLength(fMaxFlickerTime * 0.25f);
+				pLight.SetFlickerOffFadeMinLength(fMinFickerTime * 0.125f);
+				pLight.SetFlickerOffFadeMaxLength(fMaxFlickerTime * 0.125f);
+			}
+			else
+			{
+				pLight.SetDiffuseColor(pLight.GetFlickerOffColor());
+			}
+		}
+		
+		//////////////
+		// Get fade goal and speed
+		float fEffectTGoal = mfCharge;
+		float fFadeSpeed = 1.5f;
+		
+		if (mfFlickerCount > 0.f)
+		{
+			fEffectTGoal = mfCharge * 0.75f;
+			fFadeSpeed = 2.5f;
+		}
+		
+		// Fade out completely when at very low charge
+		if (mfCharge < gfDynamoLantern_EffectsOffThreshold)
+		{
+			mfCharge = 0.f;			
+			fEffectTGoal = 0.f;
+			fFadeSpeed = 0.5f;
+		}
+		
+		//////////////
+		// Effect T
+		mfEffectT = cMath_IncreaseTo(mfEffectT, afTimeStep * fFadeSpeed, fEffectTGoal);		
+		float fEffectT = cMath_Easing(eEasing_SineOut, mfEffectT);
+		
+		//////////////
+		// Update effects
+		mBaseObj.SetEffectBaseColor(fEffectT);
+		mBaseObj.SetEffectsActive(fEffectT > 0.f, false);
+				
+		//////////////
+		// Update billboard
+		// (Needs to be faded using alpha)
+		cBillboard@ pBillboard = cLux_ID_Billboard(m_idBillboardBlur);
+		if (pBillboard !is null)
+		{
+			float fAlpha = cMath_Clamp((fEffectT - 0.4f) / (1.f - 0.4f), 0.f, 1.f);
+			pBillboard.SetColor(cColor(1.f, 1.f, 1.f, fAlpha));
+		}
+	}
+	
+	//-------------------------------------
+	
+	void UpdateSound(float afTimeStep)
+	{
+		//////////////
+		// Setup vars
+		cSoundEntity@ pSound = cLux_ID_SoundEntity(m_idDynamoSound);
+		
+		bool bTurnedOn = mfCharge > gfDynamoLantern_EffectsOffThreshold && 
+						 mfPrevCharge <= gfDynamoLantern_EffectsOffThreshold;
+		bool bTurnedOff = mfCharge <= gfDynamoLantern_EffectsOffThreshold &&
+						  mfPrevCharge > gfDynamoLantern_EffectsOffThreshold;
+							  
+		//////////////
+		// Start sound?
+		if ((bTurnedOn || (m_idDynamoSound == tID_Invalid && mfCharge > gfDynamoLantern_EffectsOffThreshold)) && pSound is null)
+		{
+			@pSound = mBaseObj.PlaySound("Sound_DynamoLanternLoop", gsDynamoLantern_LoopSound, true, true);
+			m_idDynamoSound = pSound.GetID();
+			
+			mBaseObj.PlaySound("Sound_DynamoLampOn", gsDynamoLantern_LampOnSound, true, true);
+		}
+		
+		//////////////
+		// Stop sound?
+		else if (bTurnedOff && pSound !is null)
+		{
+			pSound.Stop(true);
+			m_idDynamoSound = tID_Invalid;
+			
+			mBaseObj.PlaySound("Sound_DynamoLampOff", gsDynamoLantern_LampOffSound, true, true);
+		}
+	}
+	
+	//-------------------------------------
+	
+	void UpdateShineOnAgent(cLightSpot@ apSpot, float afTimeStep)
+	{
+		//////////////
+		// Update interval
+		mfFlashLightUpdateShineOnAgentCount -= afTimeStep;
+		if (mfFlashLightUpdateShineOnAgentCount > 0.f) return;
+		
+		mfFlashLightUpdateShineOnAgentCount = cMath_RandRectf(0.1f, 0.2f);
+		
+		//////////////
+		// Make sure light is shining
+		if (mBaseObj.GetEffectsActive() == false) 
+			return;
+			
+		//////////////
+		// Iterate sensors
+		cLuxEntityComponentIterator@ pIt = mBaseObj.GetMap().GetEntityComponentIterator(eLuxEntityComponentType_LightSensor);
+		while (pIt.HasNext())
+		{
+			iLuxEntityComponent@ pComp = pIt.Next();
+			cLuxLightSensor@ pSensor = cast<cLuxLightSensor>(pComp);
+				
+			//////////////
+			// Sensor active?
+			if (pSensor.IsSensoring() == false) continue;
+			if (pSensor.GetSensitivityLevel() <= 0.f) continue;
+				
+			//////////////
+			// Collides?
+			iLuxEntity@ pEnt = pComp.GetEntity();				
+			iPhysicsBody@ pBody = pEnt.GetMainBody();
+				
+			eCollision coll = apSpot.GetFrustum().CollideAABB(pBody.GetBoundingVolume().GetMin(), 
+															 pBody.GetBoundingVolume().GetMax(), 6);
+                    
+			if (coll == eCollision_Outside) continue;
+#if BUNKER_VR
+            if(BunkerVROwnsLantern())
+            {
+                if(!BunkerVRLanternTargetVisible(apSpot,pEnt))continue;
+            }
+            else
+#endif
+            if (pEnt.CheckIsOnScreen(true) == false) continue;
+				
+			//////////////
+			// Broadcast!
+			pEnt.BroadcastMessage(eCustomEntityMessage_HitByFlashlight, null, mBaseObj.GetPosition(), 0);
+		}
+	}
+	
+	//-------------------------------------
+	
+	void UpdateAgentSeesGobo(cLightSpot@ apSpot, float afTimeStep)
+	{	
+		//////////////
+		// Update interval
+		mfFlashlightCheckAgentSeesGoboCount -= afTimeStep;
+		if (mfFlashlightCheckAgentSeesGoboCount > 0.f) return;
+		
+		mfFlashlightCheckAgentSeesGoboCount = cMath_RandRectf(0.1f, 0.2f);
+		
+		//////////////
+		// Make sure light is shining
+		if (mBaseObj.GetEffectsActive() == false) 
+			return;
+		
+		//////////////
+		// Setup vars
+		cCamera@ pCam = cLux_GetPlayer().GetCamera();		
+		array<cVector3f> vFlashlightGoboPositions;
+		array<cVector3f> vFlashlightRaycastDirs;
+		
+		bool bCheckIfAgentSeesGobo = false;
+				
+		//////////////
+		// Set 5 raycast offsets
+		float fAngle = apSpot.GetFOV() * 0.5f * 0.5f;
+		vFlashlightRaycastDirs.push_back(cVector3f(0, 0, 0));
+		vFlashlightRaycastDirs.push_back(cVector3f(fAngle, 0, 0));
+		vFlashlightRaycastDirs.push_back(cVector3f(-fAngle, 0, 0));
+		vFlashlightRaycastDirs.push_back(cVector3f(0, fAngle, 0));
+		vFlashlightRaycastDirs.push_back(cVector3f(0, -fAngle, 0));
+				
+		//////////////
+		// Set 5 raycast offsets
+		for (int i = 0; i < vFlashlightRaycastDirs.size(); ++i)
+		{
+			cVector3f vFwd = cVector3f(pCam.GetPitch(), pCam.GetYaw(), pCam.GetRoll());
+			cMatrixf mtxRot = cMath_MatrixRotateZXY(vFwd + vFlashlightRaycastDirs[i]);
+			cVector3f vRaycastDir = cMath_MatrixMul(mtxRot, cVector3f(0,0,-1));
+					
+            cVector3f vRaycastStart=pCam.GetPosition();
+#if BUNKER_VR
+            if(BunkerVROwnsLantern() && !BunkerVRLanternBeam(apSpot,vFlashlightRaycastDirs[i],vRaycastStart,vRaycastDir))continue;
+#endif
+            float fDist;
+            cVector3f vNrm;
+            if (cLux_GetClosestBody(vRaycastStart, vRaycastDir, apSpot.GetRadius() * 0.8f, fDist, vNrm) !is null)
+			{
+				bCheckIfAgentSeesGobo = true;
+				
+				cVector3f vPos = vRaycastStart + vRaycastDir * (fDist - 0.3f);						
+				vFlashlightGoboPositions.push_back(vPos);
+			}
+		}
+			
+		//////////////
+		// Update agent see gobo LOS check
+		if (bCheckIfAgentSeesGobo == false)
+			return;
+		
+		//////////////
+		// Iterate sensors
+		cLuxEntityComponentIterator@ pIt = mBaseObj.GetMap().GetEntityComponentIterator(eLuxEntityComponentType_LightSensor);
+		while (pIt.HasNext())
+		{
+			iLuxEntityComponent@ pComp = pIt.Next();
+			cLuxLightSensor@ pSensor = cast<cLuxLightSensor>(pComp);
+			iLuxEntity@ pEnt = pComp.GetEntity();
+					
+			if (pSensor.IsSensoring() == false) continue;
+			if (pEnt.GetEntityType() != eLuxEntityType_Agent) continue;
+					
+			cLuxAgent@ pAgent = cLux_ToAgent(pEnt);					
+			cVector3f vEyePos = pAgent.GetEyePostion();
+					
+			for (int i = 0; i < vFlashlightGoboPositions.size(); ++i)
+			{
+				cVector3f vPos = vFlashlightGoboPositions[i];
+						
+				//////////////
+				// Distance
+				if (cMath_Vector3Dist(vPos, pAgent.GetEyePostion()) > pAgent.GetSightRange() *pAgent.GetSightRangeMul())
+					continue;
+						
+				//////////////
+				// FOV
+				if (pAgent.GetPointIsInFOV(vPos, pAgent.GetFOV() * pAgent.GetFOVMul(), pAgent.GetCharBody().GetForward())==false)
+					continue;
+						
+				//////////////
+				// Line of sight
+				if (cLux_CheckLineOfSight(vEyePos, vPos, false, false))
+				{
+					pEnt.BroadcastMessage(eCustomEntityMessage_SeeFlashlightGobo, null, vPos, 0);
+					break;
+				}
+			}
+		}
+	}
+	
+	//-------------------------------------
+	
+	void UpdateMechanism(float afTimeStep)
+	{
+		//////////////////
+		// Setup vars
+		cMeshEntity@ pMeshEnt = mBaseObj.GetMeshEntity();
+		if (pMeshEnt is null) return;
+		
+		cBoneState@[] pBones = { pMeshEnt.GetBoneStateFromName(gsDynamiLantern_SpinnerBone),
+								 pMeshEnt.GetBoneStateFromName(gsDynamiLantern_CogBone_A),
+								 pMeshEnt.GetBoneStateFromName(gsDynamiLantern_CogBone_B) };			
+		
+		float fSpeed = cMath_Easing(eEasing_SineOut, mfEffectT);		
+		
+		//////////////////
+		// Update motion
+		{						
+			for (int i = 0; i < pBones.length(); ++i)
+			{			
+				cBoneState@ pBone = pBones[i];
+				
+				//////////////////
+				// Speed
+				float fMaxSpeed = fSpeed * gfDynamoLantern_MaxMechanismSpeed[i];				
+				bool bIncreaseSpeed = (i == 0 && fMaxSpeed > mfMechanismSpeed[i]) || 
+									  mfStopChargeDecreaseCount > 0.75f;
+				
+				if (bIncreaseSpeed)
+				{
+					mfMechanismSpeed[i] = fMaxSpeed;
+				}
+				else
+				{			
+					//////////////////
+					// Sync with sound?
+					if (i != 0 && 
+						mfMechanismDeacc[i] == 0.f && 
+						mfChargeSoundTime > 0.f)
+					{
+						mfMechanismDeacc[i] = mfMechanismSpeed[i] / mfChargeSoundTime;
+					}
+					
+					//////////////////
+					// Update speed
+					mfMechanismSpeed[i] = cMath_IncreaseTo(mfMechanismSpeed[i], afTimeStep * mfMechanismDeacc[i], 0.f);
+				}
+				
+				//////////////////
+				// Rotation
+				if (i == 2)		mfMechanismAngle[i] -= mfMechanismSpeed[i] * afTimeStep;
+				else			mfMechanismAngle[i] += mfMechanismSpeed[i] * afTimeStep;
+				
+				mfMechanismAngle[i] = mfMechanismAngle[i] % cMath_PiMul2;
+								
+				cMatrixf mtxRot = cMath_MatrixRotateZ(mfMechanismAngle[i]);
+				pBone.SetUsePreTransform(true);
+				pBone.SetPreTransform(mtxRot);
+			}
+		}
+	}
+    
+    //-------------------------------------
+	
+	void OnAfterAnimationUpdate(cMeshEntity@ apFunctions, float afTimeStep)
+	{
+#if BUNKER_VR
+        if (BunkerVROwnsLantern())
+        {
+            BunkerVRRestoreLightAim();
+            BunkerVRUpdateCord(apFunctions);
+            return;
+        }
+#endif
+		/////////////////
+		// Setup vars
+		cCamera@ pCam = cLux_GetPlayer().GetCamera();
+		cAnimationState@ pAnim = mBaseObj.GetCurrentAnimationState();
+		tString sAnim = pAnim !is null ? cString_ToLowerCase(pAnim.GetName()) : "";	
+		
+		if (pCam is null) return;
+		if (pAnim is null) return;
+		
+		cMatrixf mtxCamera = pCam.GetMatrix();		
+		bool bChargeAnimPlaying = cString_GetFirstStringPos(sAnim, "charge") != -1 &&
+								  cString_GetFirstStringPos(sAnim, "end") == -1;
+		
+		/////////////////
+		// Weight
+		float fWeightGoal = bChargeAnimPlaying ? 0.f : 1.f;
+		mfSpotlightCameraAlignmentWeight = cMath_IncreaseTo(mfSpotlightCameraAlignmentWeight, afTimeStep * 2.f, fWeightGoal);
+		
+		float fT = cMath_Easing(eEasing_ExpoInOut, mfSpotlightCameraAlignmentWeight);
+		
+		/////////////////
+		// Update rotation
+		for (int i = 0; i < m_idSpotlights.length(); ++i)
+		{
+			iLight@ pLight = cLux_ID_Light(m_idSpotlights[i]);
+			if (pLight is null) continue;
+			
+			cMatrixf mtxStart = m_mtxSpotlights[i];
+			cMatrixf mtxParentInv = cMath_MatrixInverse(mBaseObj.GetMatrix());
+			cMatrixf mtxGoal = cMath_MatrixMul(mtxParentInv, mtxCamera);	
+			
+			cQuaternion qStart = cMath_QuaternionMatrix(mtxStart.GetRotation());
+			cQuaternion qGoal = cMath_QuaternionMatrix(mtxGoal.GetRotation());
+			cQuaternion qRot = cMath_QuaternionSlerp(fT, qStart, qGoal, true);
+			
+			cMatrixf mtxNew = cMath_MatrixQuaternion(qRot);			
+			mtxNew.SetTranslation(mtxStart.GetTranslation());			
+			
+			pLight.SetMatrix(mtxNew);	
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// DEBUG
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	float DrawDebugOutput(cGuiSet@ apSet, iFontData@ apFont,float afY)
+	{
+		cAnimationState@ pAnim = mBaseObj.GetCurrentAnimationState();
+		tString sAnim = pAnim !is null ? pAnim.GetName() : "";
+		
+		afY = cLux_DrawDebugText("--------- Dynamo Lantern ---------", afY);
+		afY = cLux_DrawDebugText("Charge: " + mfCharge, afY);
+		afY = cLux_DrawDebugText("BurnTime: " + mfBurnTime, afY);
+		afY = cLux_DrawDebugText("StopChargeDecreaseCount: " + mfStopChargeDecreaseCount, afY);
+		afY = cLux_DrawDebugText("Animation: " + sAnim, afY);
+		
+		if (pAnim !is null)
+			afY = cLux_DrawDebugText("Animation time: " + pAnim.GetRelativeTimePosition(), afY);
+		
+		return afY;
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// PROPERTIES
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	float mfBurnTime = 0;	
+	int mlPutAwayTimeStamp = 0;
+	
+	float mfCharge = 0.f;
+	float mfPrevCharge = 0.f;	
+	float mfEffectT = 0.f;
+	float mfStopChargeDecreaseCount = 0.f;
+	float mfChargeSoundTime = 0.f;
+	
+	float mfFlickerCount = 0.f;
+	float mfFlickerDelay = 0.f;	
+	float mfFlashlightCheckAgentSeesGoboCount = 0.f;
+	float mfFlashLightUpdateShineOnAgentCount = 0.05f;	
+	
+	float[] mfMechanismAngle = { 0.f, 0.f, 0.f };
+	float[] mfMechanismSpeed = { 0.f, 0.f, 0.f };
+	float[] mfMechanismDeacc = { 0.f, 0.f, 0.f };
+	
+	float mfInsideLightFlickerCount = 0.f;
+	float mfInsideLightFlickerTime = -1.f;
+	
+	bool mbIsBeingLowered = false;
+	bool mbPrevEffectsActive = false;
+	bool mbFlashlightCheckAgentSeesGoboRaysFired = false;
+	
+	tID m_idDynamoSound = tID_Invalid;
+	tID m_idBillboardBlur = tID_Invalid;
+	tID[] m_idFlickerLights = { tID_Invalid, tID_Invalid };
+	
+	float mfSpotlightCameraAlignmentWeight = 1.f;
+	
+	tID[] m_idSpotlights = {tID_Invalid, tID_Invalid };
+	cMatrixf[] m_mtxSpotlights = { cMatrixf_Identity, cMatrixf_Identity };
+	
+	//------------------------------------------------------------
+}

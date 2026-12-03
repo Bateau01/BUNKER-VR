@@ -1,0 +1,1330 @@
+#include "custom/modules/ModuleInterfaces_Custom.hps"
+#include "custom/player/PlayerTypes_Custom.hps"
+#include "helpers/helper_audio.hps"
+
+//-------------------------------------------------------
+
+/////////////////////////////////////////
+// ITEM HANDLER
+/////////////////////////////////////////
+
+//-------------------------------------------------------
+
+/**
+* @param aInstance, inventory instance,
+* @param abIgnoreHidden, if it should include hidden items (i.e. bullets)
+*/
+
+bool Item_GetInventoryIsFull(eInventoryInstance aInstance=eInventoryInstance_Player, bool abIgnoreHidden=false)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	int lCount = pHandler.GetItemCount(aInstance, abIgnoreHidden);
+	return lCount >= pHandler.GetCurrentSlotsCount(aInstance);
+}
+
+//-------------------------------------------------------
+
+bool Item_GetPlayerInventoryIsFull()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	int lCount = pHandler.GetItemCount(eInventoryInstance_Player, true);
+	return lCount >= pHandler.GetCurrentSlotsCount(eInventoryInstance_Player);
+}
+
+//-------------------------------------------------------
+
+/**
+* @param aInstance, inventory instance,
+*/
+
+int Item_GetCurrentSlotsCount(eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetCurrentSlotsCount(aInstance);
+}
+
+//-------------------------------------------------------
+
+void Item_SetCurrentSlotsCount(int alValue, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetCurrentSlotsCount(aInstance, alValue);
+}
+
+//-------------------------------------------------------
+
+int Item_GetPlayerInventoryDefaultSlotsCount()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetPlayerInventoryDefaultSlotsCount();
+}
+
+//-------------------------------------------------------
+
+int Item_GetMaxSlotsCount(eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetMaxSlotsCount(aInstance);
+}
+
+//-------------------------------------------------------
+
+void Item_OnNewGame()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.OnNewGame();
+}
+
+//-------------------------------------------------------
+
+/**
+* @param aInstance, inventory instance,
+* @param asType, Item type,
+* @param abDrawGuiAnimation, if the gui animation shoul play
+* @return The new item's ID
+*/
+
+tString Item_AddToInventory(const tString& in asType, eInventoryInstance aInstance=eInventoryInstance_Player, bool abDrawGuiAnimation = false)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.AddToInventory(aInstance, asType, abDrawGuiAnimation);
+}
+
+//-------------------------------------------------------
+
+/**
+ * @param aInstance, inventory instance,
+ */
+void Item_ClearInventory(eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.ClearInventory(aInstance);
+}
+
+//-------------------------------------------------------
+
+/**
+* @param aInstance, inventory instance,
+* @param asType, Item type
+* @param alCount, How many? Should be >1
+*/
+void Item_AddManyToInventory(const tString& in asType, int alCount, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.AddManyToInventory(aInstance, asType, alCount);
+}
+
+//-------------------------------------------------------
+
+/**
+* If it's a stack, simply removes one from the stack!
+* @param aInstance, inventory instance,
+* @param asItemID The item's ID
+*/
+#if BUNKER_VR
+
+// Motion-only commit for an already-authorized, newly created throwable.
+// The inventory/activation owner must authorize before calling. No debit,
+// collision changes, artificial impulse, camera aiming or fuse changes here.
+bool BunkerVR_ApplyThrowableMotion(uint64 epoch, uint64 frame, const tID &in id)
+{
+    if (!cLux_VR_InteractionEnabled() || epoch != cLux_VR_GetEpoch()) return false;
+    cLuxProp@ prop=cLux_ID_Prop(id);
+    // Audited grenade/flare thrown entities have exactly one dynamic body.
+    // Do not silently generalize this path to authored joint assemblies.
+    if (prop is null || prop.GetBodyNum()!=1) return false;
+    iPhysicsBody@ body=prop.GetMainBody();
+    if (body is null || body.GetMass()<=0.f) return false;
+    cVector3f centre=cMath_MatrixMul(body.GetWorldMatrix(),body.GetMassCenter());
+    cVector3f velocity=cVector3f(0.f), angular=cVector3f(0.f);
+    if (!cLux_VR_ThrowableMotion(epoch,frame,centre,velocity,angular)) return false;
+    // No authored callback occurs between validation and these native setters.
+    body.SetLinearVelocity(velocity);
+    body.SetAngularVelocity(angular);
+    // R37 debug 2a item 8: the releasing hand ignores the new thrown body for 0.1 s, as
+    // native ThrowProp switches its collision off for 0.1 s; no drop sound at the release point.
+    // R38 A1: the releasing hand is the one holding the item (VR_ItemSide; right unless a
+    // side-routed item is held in the left).
+    cLux_VR_ThrowReleaseExclude(epoch,cLux_VR_ItemSide(epoch),body);
+    return true;
+}
+
+// Returns a quarantined factory actor and a prepared permit. The weapon
+// caller owns the primitive write and rolls it back if commitment is denied.
+bool BunkerVR_PrepareEjectRound(const tString &in name, uint kind, bool spent,
+    const tID &in weaponID, const cMatrixf &in weapon, const cMatrixf &in socket,
+    const cVector3f &in kick, uint64 &out token, uint64 &out permit,
+    tID &out entityID, tID &out bodyID)
+{
+    token=0;permit=0;entityID=tID_Invalid;bodyID=tID_Invalid;
+    uint64 epoch=cLux_VR_GetEpoch();
+    cLuxMap@ map=cLux_GetCurrentMap();
+    if(map is null || kind>1 || map.GetEntityByName(name) !is null)return false;
+    token=cLux_VR_BeginRoundEjection(epoch,kind,spent,weaponID,map.GetPhysicsWorld(),name,weapon,socket,kick);
+    if(token==0)return false;
+    tString file="entities/bunker_vr/ammunition/"+(kind==0?"revolver":"shotgun")+(spent?"_spent.ent":"_live.ent");
+    map.CreateEntity(name,file,socket,cVector3f(1.f));
+    @map=null;
+    if(epoch!=cLux_VR_GetEpoch())return false;
+    @map=cLux_GetCurrentMap();
+    cLuxProp@ actor=map is null?null:cast<cLuxProp>(map.GetEntityByName(name));
+    if(actor is null)return false;
+    entityID=actor.GetID();
+    iPhysicsBody@ body=actor.GetMainBody();
+    if(body is null)return false;
+    bodyID=body.GetID();
+    // Constructors must have quarantined the exact typed creation, including
+    // during cold loading. Do not repair an unexpectedly public actor here.
+    if(actor.GetFileName()!=file || actor.GetScriptableIsSaved() || body.GetScriptableIsSaved() ||
+       !actor.GetInteractionDisabled() || body.GetCollide() || body.GetGravity())return false;
+    // Spent cases are short visual effects, not ammunition resources. Keep
+    // their simple construction body non-colliding; no hull factory/lease.
+    if(spent)return true;
+    int configured=cLux_VR_ConfigureRoundShape(epoch,map.GetPhysicsWorld(),body,actor);
+    @body=null;@actor=null;@map=null;
+    if(epoch!=cLux_VR_GetEpoch())return false;
+    @map=cLux_GetCurrentMap();@actor=cLux_ID_Prop(entityID);
+    if(map is null || actor is null || actor.GetName()!=name || actor.GetFileName()!=file)return false;
+    @body=actor.GetMainBody();
+    if(configured!=7 || body is null || body.GetID()!=bodyID)return false;
+    permit=cLux_VR_PrepareRoundEjection(epoch,token,map.GetPhysicsWorld(),body,actor,entityID,bodyID);
+    return permit!=0;
+}
+void BunkerVR_CancelEjectRound(uint64 epoch,uint64 token,const tID &in entityID)
+{
+    if(epoch!=cLux_VR_GetEpoch())return;
+    if(token!=0)cLux_VR_CancelRoundEjection(epoch,token);
+    cLuxProp@ actor=cLux_ID_Prop(entityID);
+    if(actor is null || actor.GetScriptableIsSaved())return;
+    cLuxMap@ map=actor.GetMap();
+    if(map !is null)map.DestroyEntity(actor);
+}
+bool BunkerVR_FinishEjectRound(uint64 epoch,uint64 token,uint64 permit,const tID &in weaponID,
+    const tID &in entityID,const tID &in bodyID,bool spent)
+{
+    if(epoch!=cLux_VR_GetEpoch())return false;
+    cLuxProp@ actor=cLux_ID_Prop(entityID);
+    if(actor is null || actor.GetScriptableIsSaved() || !actor.GetInteractionDisabled())return false;
+    iPhysicsBody@ body=actor.GetMainBody();
+    if(body is null || body.GetID()!=bodyID || body.GetCollide() || body.GetGravity())return false;
+    cVector3f centre=cMath_MatrixMul(body.GetWorldMatrix(),body.GetMassCenter());
+    cVector3f velocity=cVector3f(0.f),omega=cVector3f(0.f);
+    if(!cLux_VR_CapturedRoundEjectionMotion(epoch,token,centre,velocity,omega))return false;
+    if(spent)
+    {
+        tString file=actor.GetFileName();
+        if(permit!=0 || (file!="entities/bunker_vr/ammunition/revolver_spent.ent" &&
+            file!="entities/bunker_vr/ammunition/shotgun_spent.ent") ||
+            !cLux_VR_CancelRoundEjection(epoch,token))return false;
+        // End the construction scope without enrolling a reloadable resource.
+        body.SetGravity(true);body.SetCollide(false);
+        body.SetLinearVelocity(velocity);body.SetAngularVelocity(omega);
+        actor.SetVarBool("BunkerVR_CosmeticEjection",true);
+        if(actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(true);
+        if(cLux_VR_RoundSaveProbe())LogNewLine("BUNKER_VR_COSMETIC_EJECTION615 "+actor.GetName()+" COLLIDE "+body.GetCollide()+" SAVED "+actor.GetScriptableIsSaved());
+        return true;
+    }
+    if(!cLux_VR_CommitRoundEjection(epoch,token,permit,weaponID,entityID,bodyID))return false;
+    // Callback-free leaf setters after accepted transfer. Captured rigid
+    // motion remains valid even if synchronous loading aged controller input.
+    actor.SetVarBool("BunkerVR_AmmoCommitted",!spent);
+    actor.SetScriptableIsSaved(!spent);body.SetScriptableIsSaved(!spent);
+    actor.SetInteractionDisabled(spent);
+    body.SetGravity(true);body.SetCollide(true);
+    body.SetLinearVelocity(velocity);body.SetAngularVelocity(omega);
+    if(actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(true);
+    if(cLux_VR_RoundSaveProbe())LogNewLine("BUNKER_VR_EJECTION_COMMITTED113 SPENT "+spent+" SAVED "+actor.GetScriptableIsSaved());
+    return true;
+}
+
+bool BunkerVR_TakeLooseRound(const tString &in type)
+{
+    iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+    if (handler is null) return false;
+    tString id = ItemType_GetFirstInInventory(type);
+    if (id == "") return false;
+    iScrItem@ entry = handler.GetItemByID(id);
+    if (entry is null) return false;
+    return handler.BunkerVRTakeLooseRound(id, type, entry.GetAmount());
+}
+
+#endif
+void Item_RemoveFromInventory(tString& in asItemID, eInventoryInstance aInstance=eInventoryInstance_Player, bool abWholeBulk = false, bool abSkipUnequip = false)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.RemoveFromInventory(aInstance, asItemID, abWholeBulk, abSkipUnequip);
+}
+
+//-------------------------------------------------------
+
+/**
+ * Pick up an item in the world and put the item type it represents into the player's inventory.
+ * Item type should be set using Item_SetEntityItemType() (like Prop_Pickup does)
+ * @param asEntityName Entity to pick up
+ * @param abMakeHeld Put it into your hands - only works if the item is spawnable
+ * @param abThenPutAway Put it away when done
+ * @return the inventory ID of the new item
+ */
+tString Item_PickUpEntity(const tString& in asEntityName,  bool abMakeHeld=false, bool abThenPutAway=true)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.PickUpEntity(asEntityName, abMakeHeld, abThenPutAway);
+}
+
+//-------------------------------------------------------
+
+bool Item_IsPickingUp()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.IsPickingUpItem();
+}
+
+//-------------------------------------------------------
+
+/**
+ * @param asEntityID Item ID
+ * */
+ 
+void Item_DropAsEntity(const tString&in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.DropAsEntity(asItemID);
+}
+
+//-------------------------------------------------------
+
+//TODO: Check if this is needed
+/** If this item exists in the player's inventory and it is droppable,
+ * spawns an entity in the level to represent the item and removes it from the inventory.
+ * The entity file comes from ItemTypes.cfg 
+ * @param asEntityID Item ID
+ * @return name of the new entity, or "" if it failed.
+ */
+tString Item_SpawnAsEntity(const tString& in asItemID, const cMatrixf& in aTransform = cMatrixf_Identity)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.SpawnAsEntity(asItemID, aTransform);
+}
+
+//-------------------------------------------------------
+
+/** Called when using one item on another in the inventory.
+ * @param asItemAID First item
+ * @param asItemBID Second item
+ * @param aInventoryInstanceA First item's inventory parent
+ * @param aInventoryInstanceB Second item's inventory parent.
+ * @return True if the combo changes the inventory list in any way
+ */
+ 
+bool Item_Combine(const tString& in asItemAID, const tString& in asItemBID, eInventoryInstance aInventoryInstanceA, eInventoryInstance aInventoryInstanceB)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.Combine(asItemAID, asItemBID, aInventoryInstanceA, aInventoryInstanceB);
+}
+
+//-------------------------------------------------------
+
+/** 
+ * Use hand to take out item from inventory
+ * @param abThenPutAway Put it away as soon as it's finished coming out.
+ */
+void Item_TakeOut(const tString& in asItemID, bool abThenPutAway = false)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.TakeOut(asItemID, abThenPutAway);
+}
+
+//-------------------------------------------------------
+
+/** 
+ * Equip item - might mean take out into right or left hand
+ */
+void Item_Equip(const tString& in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.Equip(asItemID);
+}
+
+//-------------------------------------------------------
+
+/** 
+ * Put a currently held item away.
+ */
+void Item_Unequip(const tString& in asItemID, bool abInstant=false)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.Unequip(asItemID,abInstant);
+}
+
+//-------------------------------------------------------
+
+/** 
+ * Put a currently held item away.
+ */
+void Item_PutAway(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.PutAway(aHand);
+}
+
+//-------------------------------------------------------
+
+/** Checks if the player is holding an item.
+ * @param aHand Hand holding the item
+ * @return True if any item is held on a specific hand.
+ */
+bool Item_IsHeld(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.IsItemHeld(aHand);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetHeld(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetHeldItem(aHand);
+}
+
+//-------------------------------------------------------
+
+/** Returns the entity name of the specified item
+ * @param asItemID, id of the item
+ */
+tString Item_GetItemEntity(const tString &in asItemID)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	if (pItem is null)
+	{
+		Error("No item with ID " + asItemID + "found for 'Item_GetItemEntity()'");
+		return "";
+	}
+	
+	eItemHandlerHand hand = pItem.GetType().GetEquipHand();	
+	tString sEntity = pItem.GetInternalEntity();
+	
+	if (pHandler.GetHeldItem(hand) == asItemID)			sEntity = pHandler.GetHeldEntity(hand);
+	else if (pItem.GetType().IsAccessory())				sEntity = pHandler.GetAccessoryEntityByID(asItemID);
+	
+	return sEntity;	
+}
+
+//-------------------------------------------------------
+
+/** Checks which item is the player holding.
+ * @param aHand Hand holding the item
+ * @return the name of the held item.
+ */
+tString Item_GetHeldType(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	if (pHandler is null) return "";
+	
+	tString sItem = pHandler.GetHeldItem(aHand);
+	if (sItem=="") return "";
+	
+	iScrItem@ pItem = pHandler.GetItemByID(sItem);
+	if (pItem is null) return "";
+	
+	return pItem.GetTypeID();
+}
+
+//-------------------------------------------------------
+
+/** Gets whether the item the player is holding is meant to use arm animations.
+ * @param aHand Hand holding the item
+ * @return true if the item is meant to use arm animations.
+ */
+bool Item_GetUsesArmAnimation(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(pHandler.GetHeldItem(aHand));
+	if (pItem is null) return false;
+	return pItem.GetType().GetUsesArmAnimation();
+}
+
+//-------------------------------------------------------
+
+/** Gets state of held item
+ * @param aHand Hand holding the item
+ * @return the state of the held item.
+ */
+int Item_GetHeldState(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	tString sItem = pHandler.GetHeldItem(aHand);
+	if (sItem=="")
+		return -1;
+	
+	return pHandler.GetHeldItemState(aHand);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetHeldEntity(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetHeldEntity(aHand);
+}
+
+//-------------------------------------------------------
+
+bool Item_GetCanUseOnWorld(eItemHandlerHand aHand, const tString& in asEntity)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.CanUseHeldItemOnWorld(aHand, asEntity);
+}
+
+//-------------------------------------------------------
+
+bool Item_GetCanUseOnSelf(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.CanUseHeldItemOnSelf(aHand);
+}
+
+//-------------------------------------------------------
+
+void Item_UseHeldOnWorld(eItemHandlerHand aHand, const tString& in asEntity)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.UseHeldItemOnWorld(aHand, asEntity);
+}
+
+//-------------------------------------------------------
+
+void Item_UseHeldOnSelf(eItemHandlerHand aHand)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.UseHeldItemOnSelf(aHand);
+}
+
+//-------------------------------------------------------
+
+void Item_StopUsing(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.StopUsingItem(aHand);
+}
+
+//-------------------------------------------------------
+
+void Item_SetDisableUseOnSelf(const tString &in asItem, bool abX)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItem);
+	if (pItem is null)
+	{
+		Error("Found no item by the name " + asItem + " to call SetDisableUseOnSelf(bool abX) on.");
+		return;
+	}
+	pItem.SetDisableUseOnSelf(abX);
+}
+
+//-------------------------------------------------------
+/** Instantly put away the item in your hand. */
+
+void Item_KillHeldItem(eItemHandlerHand aHand)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.KillHeldItem(aHand);
+}
+
+//-------------------------------------------------------
+
+bool Item_TakeOutLast(eItemHandlerHand aHand)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	tString sLast = pHandler.GetLastHeldItem(aHand);
+	if (pHandler.GetItemByID(sLast) is null)
+		return false;
+		
+	pHandler.Equip(sLast);
+	return true;
+}
+
+//-------------------------------------------------------
+
+void Item_SetUseAltInventoryIcon(const tString &in asItemID, bool abX, bool abWhenSketchbookClosed = true)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem=pHandler.GetItemByID(asItemID);
+	pItem.SetUseAltInventoryIcon(abX, abWhenSketchbookClosed);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetActiveInventoryIcon(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(pHandler.GetHeldItem(aHand));
+	return pItem.GetActiveInventoryIcon();
+}
+
+//-------------------------------------------------------
+
+void Item_SetHidden(const tString &in asItemID, bool abX)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	if (pItem !is null)
+		pItem.SetHidden(abX);
+}
+
+//-------------------------------------------------------
+
+bool Item_GetHidden(const tString &in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	return pItem !is null ? pItem.GetHidden() : false;
+}
+
+//-------------------------------------------------------
+
+bool Item_GetIsWeapon(const tString &in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	return pItem !is null ? pItem.GetIsWeapon() : false;
+}
+
+//-------------------------------------------------------
+
+void Item_ToggleHeldItem(const tString&in asItem, eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.ToggleHeldItem(asItem, aHand);
+}
+
+//-------------------------------------------------------
+
+void Item_SetFocusOutroAnimation(const tString&in asAnim)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetFocusOutroAnimation(asAnim);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetFocusOutroAnimation()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetFocusOutroAnimation();
+}
+
+//-------------------------------------------------------
+
+void Item_SetItemMeshVisible(eItemHandlerHand aHand)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetItemMeshVisible(aHand);
+}
+
+//-------------------------------------------------------
+
+void Item_FlashItemCount(int alFlashCount = 1)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.FlashItemCount(alFlashCount);
+}
+
+//-------------------------------------------------
+
+void Item_GiveAll()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.GiveAllItems();
+}
+
+//-------------------------------------------------
+
+int Item_GetHandHeldState(eItemHandlerHand aHand = eItemHandlerHand_Right)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));	
+	return pHandler.GetHeldItemState(aHand);
+}
+
+//-------------------------------------------------
+
+void Item_ShowFuelCount(bool abEmpty, bool abRemainOnScreen = true)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+	pHandler.ShowFuelCount(abEmpty, abRemainOnScreen);
+}
+
+//-------------------------------------------------
+
+void Item_ShowBottleCount(bool abEmpty, bool abRemainOnScreen = true)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+	pHandler.ShowBottleCount(abEmpty, abRemainOnScreen);
+}
+
+//-------------------------------------------------
+
+void Item_SetPlayUnequipAnim(const tString &in asItemID, bool abX)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+	
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	if (pItem !is null)
+		pItem.SetPlayUnequipAnim(abX);
+}
+
+//-------------------------------------------------
+
+int Item_GetUsingState(const tString &in asItemType)
+{
+	iScrItemHandler_Interface@ pHandler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+	
+	iScrItem@ pItem = pHandler.GetItemByID(pHandler.GetFirstOfTypeInInventory(eInventoryInstance_Player, asItemType));
+	return pItem !is null ? pItem.GetType().GetUsingState() : -1;
+}
+
+//-------------------------------------------------------
+
+tString Item_GetLastWeaponUsed()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetLastWeaponUsed();
+}
+
+void Item_SetLastWeaponUsed(const tString&in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetLastWeaponUsed(asItemID);
+}
+
+//-------------------------------------------------------
+
+void Item_EquipTempRTUItem(const tString&in asItemID, eItemHandlerHand aHand)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.EquipTempRTUItem(asItemID, aHand);
+}
+
+//-------------------------------------------------
+
+void Item_RemoveTempRTUItem(const tString&in asHolsterAnim)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.RemoveTempRTUItem(asHolsterAnim);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetTempRTUItemEntity()
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetTempRTUItemEntity();
+}
+
+//-------------------------------------------------
+
+/**
+* Removes items of a particular type
+* @param asType, Item type
+* @param alCount, number of items of that type to remove. If -1, removes all
+*/
+void ItemType_RemoveFromInventory(const tString& in asType, int alCount=-1, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.RemoveTypeFromInventory(aInstance, asType, alCount);
+}
+
+//-------------------------------------------------------
+
+
+void Item_AddToInventoryFromOtherInventory(const tString&in asItemID, eInventoryInstance aSourceInstance, eInventoryInstance aDestinationInstance)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.AddToInventoryFromInventory(asItemID, aSourceInstance, aDestinationInstance);
+}
+
+//-------------------------------------------------------
+
+bool ItemType_GetHasRequitedItemToEquip(const tString&in asItem)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetHasRequitedItemToEquip(asItem);
+}
+
+//-------------------------------------------------------
+
+/**
+* @param asType The item type
+* @return true if one or more of these items is in the inventory
+*/
+bool ItemType_IsInInventory(const tString& in asType, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.IsTypeInInventory(aInstance, asType);
+}
+
+//-------------------------------------------------------
+
+/**
+* @param asType The item type
+* @return the number of items of this type in the inventory
+*/
+int ItemType_GetCountInInventory(const tString& in asType, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetTypeCountInInventory(aInstance, asType);
+}
+
+//-------------------------------------------------------
+
+int Item_GetContentTypeCountInInventory(const tString& in asType)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetContentTypeCountInInventory(asType);
+}
+
+//-------------------------------------------------------
+
+/**
+ * Get the ID of the first item of this type in the inventory
+* @param asType The item type
+* @return the ID, or "" if no ID.
+*/
+tString ItemType_GetFirstInInventory(const tString& in asType, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetFirstOfTypeInInventory(aInstance, asType);
+}
+
+//-------------------------------------------------------
+
+/** If this item type is droppable,
+ * spawns an entity in the level to represent the item at
+ * the given location.
+ * The entity file comes from ItemTypes.cfg 
+ * @param asType Item type
+ * @param aTransform Position to spawn it at
+ * @return name of the new entity, or "" if it failed.
+ */
+tString ItemType_SpawnAsEntity(const tString& in asType, const cMatrixf& in aTransform, const tString& in asName="", float afScale=1.0f, eItemSpawn aSpawn=eItemSpawn_World, eItemSpawnType aSpawnType=eItemSpawnType_Default)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.SpawnTypeAsEntity(asType, aTransform, asName, afScale, aSpawn, aSpawnType);
+}
+
+//-------------------------------------------------------
+ 
+ /**
+  * @brief 
+  * @param aInstance, the inventory instance.
+  * @param in asType, Item type.
+  * @return True if there's enough space in the inventory.
+  */
+bool ItemType_WillFit(const tString& in asType, bool abIgnoreHidden=false, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.WillItemTypeFit(aInstance, asType, abIgnoreHidden);
+}
+
+//-------------------------------------------------------
+// Containers
+//-------------------------------------------------------
+
+//-------------------------------------------------------
+
+int Item_GetAmount(const tString& in asItem)
+{
+	if(asItem == "")
+		return 0;
+	int lUnits = 0;
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItem);
+	if (pItem is null)
+	{
+		Error("Can't find item:"+asItem+" for Item_GetAmount");
+		return 0;
+	}
+	return pItem.GetAmount();
+}
+
+//-------------------------------------------------------
+
+void Item_DecreaseAmount(const tString& in asItem, int alAmount)
+{
+	if(asItem == "") return;
+	
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItem);
+	if (pItem is null)
+	{
+		Error("Can't find item:"+asItem+" for Item_DecreaseAmount");
+		return;
+	}
+
+	int lCount = pItem.GetAmount();
+	pItem.SetAmount(lCount-alAmount);
+}
+
+//-------------------------------------------------------
+
+void Item_IncreaseAmount(const tString& in asItem, int alAmount)
+{
+	if(asItem == "") return;
+	
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItem);
+	if (pItem is null)
+	{
+		Error("Can't find item:"+asItem+" for Item_IncreaseAmount");
+		return;
+	}
+
+	int lCount = pItem.GetAmount();
+	pItem.SetAmount(lCount+alAmount);
+}
+
+//-------------------------------------------------------
+
+float Item_GetFullness(const tString& in asItem)
+{
+	if(asItem == "") return 0;
+	
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItem);
+	if (pItem is null)
+	{
+		Error("Can't find item:"+asItem+" for Item_GetFullness");
+		return 0;
+	}
+	return pItem.GetFullness();
+}
+
+//-------------------------------------------------------
+
+void Item_SetAmount(const tString& in asItemID, int alAmount, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	for (uint i=0; i<pHandler.GetItemCount(aInstance); ++i)
+	{
+		iScrItem@ pItem = pHandler.GetItem(aInstance, i);
+		if (pItem.GetType().GetID() != asItemID) continue;
+		
+		pItem.SetAmount(alAmount);
+	}
+}
+
+//-------------------------------------------------------
+
+int Item_GetAmountMax(const tString& in asItem)
+{
+	if(asItem == "") return 0;
+	
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItem);
+	if (pItem is null)
+	{
+		Error("Can't find item:"+asItem+" for Item_GetAmountMax");
+		return 0;
+	}
+	
+	return pItem.GetType().GetAmountMax();
+}
+
+//-------------------------------------------------------
+// Entities
+//-------------------------------------------------------
+
+void Item_SetEntityItemType(const tString& in asEntity, const tString& in asTypeID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetEntityItemType(asEntity, asTypeID);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetEntityItemType(const tString& in asEntity)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetEntityItemType(asEntity);	
+}
+
+//-------------------------------------------------------
+
+void Item_CopyItemDataToEntity(const tString& in asItemID, const tString& in asEntity)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	if (pItem is null)
+		return;
+	pHandler.CopyItemDataToEntity(pItem, asEntity);	
+}
+
+//-------------------------------------------------------
+
+void Item_CopyEntityToItemData(const tString& in asEntity, const tString& in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	iScrItem@ pItem = pHandler.GetItemByID(asItemID);
+	if (pItem is null)
+		return;
+	pHandler.CopyEntityToItemData(asEntity, pItem);	
+}
+
+//-------------------------------------------------------
+
+void Item_SetEntityHealth(const tString& in asEntity, float afX)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetEntityHealth(asEntity, afX);
+}
+
+//-------------------------------------------------------
+
+void Item_SetEntityContent(const tString& in asEntity, const tString& in asSubType, int alLevel)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.SetEntityContent(asEntity, asSubType, alLevel);	
+}
+//-------------------------------------------------------
+
+tString Item_GetAnimationName(const tString& in asEntity)
+{
+	cScript_RunGlobalFunc(asEntity, "cScrPropPickup", "_Global_GetAnimationName");
+	return cScript_GetGlobalReturnString();
+}
+
+//-------------------------------------------------------
+
+tString Item_GetAnimationNameSpecific(const tString& in asEntity, const tString& in asType)
+{
+	cScript_SetGlobalArgString(0, asEntity);
+	cScript_SetGlobalArgString(1, asType);
+	cScript_RunGlobalFunc(asEntity, "cScrPropPickup", "_Global_GetAnimationNameSpecific");
+	return cScript_GetGlobalReturnString();
+}
+
+//-------------------------------------------------------
+
+void Item_ReduceContentCount(const tString &in asContentType, int alAmount, eInventoryInstance aInstance=eInventoryInstance_Player)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	for (uint i=0; i<pHandler.GetItemCount(aInstance); ++i)
+	{
+		iScrItem@ pItem = pHandler.GetItem(aInstance, i);
+		
+		if (pItem.GetType().GetContainerContentType()!=asContentType) continue;
+		
+		int lAmount = pItem.GetAmount();
+		if (lAmount<=0) continue;
+		if (lAmount >= alAmount)
+		{
+			pItem.SetAmount(lAmount - alAmount);
+			return;
+		}
+		else
+		{
+			pItem.SetAmount(0);
+			alAmount -= lAmount;
+		}
+	}
+}
+
+//-------------------------------------------------------
+
+/////////////////////////////////////////
+// POCKET WATCH
+/////////////////////////////////////////
+
+//-------------------------------------------------------
+
+void PocketWatch_WindUp(bool abInstant)
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "PocketWatch")
+		return;
+	
+	/////////////////
+	// Play animation
+	if (abInstant == false)
+	{
+		if (cLux_GetPlayer().GetCurrentStateId() != ePlayerState_Normal)
+			cLux_GetPlayer().ChangeState(ePlayerState_Normal);
+		
+		cScript_RunGlobalFunc("State_UsingPocketWatch", "", "_Global_SetupWindUp");
+		cLux_GetPlayer().ChangeState(ePlayerState_Custom_UsingPocketWatch);
+		return;
+	}
+	
+	/////////////////
+	// Skip animatons
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	PocketWatch_WindUpInstant(sEnt);
+}
+
+//-------------------------------------------------------
+
+void PocketWatch_WindUpInstant(const tString &in asEntity)
+{
+	cScript_SetGlobalArgBool(0, true);
+	
+	cScript_RunGlobalFunc(asEntity, "cScrPropPocketWatch", "_Global_WindUpPocketWatch");
+	cScript_RunGlobalFunc("State_UsingPocketWatch", "", "_Global_SetWindupTimestamp");
+}
+
+//-------------------------------------------------------
+
+void PocketWatch_WindUpIfNeeded(bool abInstant)
+{
+	cScript_RunGlobalFunc("State_UsingPocketWatch", "", "_Global_GetWindupNeeded");
+	bool bWindupNeeded = cScript_GetGlobalReturnBool();
+	
+	if (bWindupNeeded) PocketWatch_WindUp(abInstant);
+}
+
+//-------------------------------------------------------
+
+bool PocketWatch_GetWindUpNeeded()
+{
+	cScript_RunGlobalFunc("State_UsingPocketWatch", "", "_Global_GetWindupNeeded");
+	return cScript_GetGlobalReturnBool();
+}
+
+//-------------------------------------------------------
+
+void PocketWatch_ForceWindUp()
+{
+	cScript_RunGlobalFunc("State_UsingPocketWatch", "", "_Global_ForceWindup");
+}
+
+//-------------------------------------------------
+
+void PocketWatch_Stop()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "PocketWatch")
+		return;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	
+	cScript_RunGlobalFunc(sEnt, "cScrPropPocketWatch", "_Global_StopPocketWatch");
+}
+
+//-------------------------------------------------
+
+void PocketWatch_Reset()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "PocketWatch")
+		return;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropPocketWatch", "_Global_ResetPocketWatch");
+}
+
+//-------------------------------------------------
+
+bool PocketWatch_GetIsRunning()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "PocketWatch")
+		return false;
+		
+	tString sEnt = Item_GetItemEntity(ItemType_GetFirstInInventory("PocketWatch"));
+	cScript_RunGlobalFunc(sEnt, "cScrPropPocketWatch", "_Global_GetIsRunning");
+	return cScript_GetGlobalReturnBool();
+}
+
+//-------------------------------------------------------
+
+void PocketWatch_Run()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "PocketWatch")
+		return;
+	
+	cScript_RunGlobalFunc("State_UsingPocketWatch", "", "_Global_SetupClick");
+	cLux_GetPlayer().ChangeState(ePlayerState_Custom_UsingPocketWatch);
+}
+
+//-------------------------------------------------------
+
+//////////////////////////////////////////////////////
+// LIGHT SOURCE
+//////////////////////////////////////////////////////
+
+//-------------------------------------------------------
+
+bool Item_IsLightSourceActive()
+{
+	cScript_RunGlobalFunc("LuxPlayer", "", "_Global_GetLanternOn");
+	return cScript_GetGlobalReturnBool();
+}
+
+//-------------------------------------------------------
+
+/////////////////////////////////////////
+// HOTKEYS
+/////////////////////////////////////////
+
+//-------------------------------------------------------
+
+void Item_ClearHotkey(int alSlot)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.ClearHotkey(alSlot);
+}
+
+//-------------------------------------------------------
+
+void Item_AssignToHotkey(int alSlot, const tString& in asItemID)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.AssignToHotkey(alSlot, asItemID);
+}
+	
+//-------------------------------------------------------
+	
+void Item_TriggerHotkey(int alSlot)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	pHandler.TriggerHotkey(alSlot);
+}
+
+//-------------------------------------------------------
+
+tString Item_GetAssignedToHotkey(int alSlot)
+{
+	iScrItemHandler_Interface @pHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+	return pHandler.GetHotKeyItem(alSlot);
+}
+
+//-------------------------------------------------------
+
+/////////////////////////////////////////
+// DYNAMO LANTERN
+/////////////////////////////////////////
+
+//-------------------------------------------------
+
+void DynamoLantern_Charge()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Left) != "DynamoLantern")
+		return;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Left);
+	cScript_RunGlobalFunc(sEnt, "cScrPropDynamoLantern", "_Global_Charge");
+}
+
+//-------------------------------------------------
+
+float DynamoLantern_GetCharge()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Left) != "DynamoLantern")
+		return 0.f;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Left);
+	cScript_RunGlobalFunc(sEnt, "cScrPropDynamoLantern", "_Global_GetCharge");
+	return cScript_GetGlobalReturnFloat();
+}
+
+//-------------------------------------------------
+
+/////////////////////////////////////////
+// LIGHTER
+/////////////////////////////////////////
+
+//-------------------------------------------------
+
+void Lighter_Ignite()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "Lighter")
+		return;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropLighter", "_Global_Ignite");
+}
+
+//-------------------------------------------------
+
+void Lighter_Close()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "Lighter")
+		return;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropLighter", "_Global_Close");
+}
+
+//-------------------------------------------------
+
+bool Lighter_GetLit()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "Lighter")
+		return false;
+	
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropLighter", "_Global_GetLit");
+	return cScript_GetGlobalReturnBool();
+}
+
+//-------------------------------------------------
+
+//////////////////////////////////////
+// TORCH
+//////////////////////////////////////
+
+//-------------------------------------------------------
+
+bool Torch_GetIsBurned()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "Torch")
+		return false;
+		
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropTorch", "_Global_GetIsBurned");
+	return cScript_GetGlobalReturnBool();
+}
+
+//-------------------------------------------------------
+
+void Torch_SetAimAttributes(bool abX)
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "Torch")
+		return;
+	
+	cScript_SetGlobalArgBool(0, abX);
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropTorch", "_Global_SetTorchAimAttributes");
+}
+
+//-------------------------------------------------------
+
+void Torch_SetBurnSpeedMul(float afX)
+{
+	cScript_SetGlobalArgFloat(0, afX);
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropTorch", "_Global_SetBurnSpeedMul");
+}
+
+//-------------------------------------------------------
+
+float Torch_GetHealth()
+{
+	if (Item_GetHeldType(eItemHandlerHand_Right) != "Torch")
+		return 0;
+		
+	tString sEnt = Item_GetHeldEntity(eItemHandlerHand_Right);
+	cScript_RunGlobalFunc(sEnt, "cScrPropTorch", "_Global_GetHealth");
+	return cScript_GetGlobalReturnFloat();
+}
+
+//-------------------------------------------------------
+
+/////////////////////////////////////////
+// RANDOMIZATION
+/////////////////////////////////////////
+
+//-------------------------------------------------------
+
+int Randomizer_GetTotalItemCount(const tString &in asItemType)
+{
+	iScrRandomizerHandler_Interface @pHandler = cast<iScrRandomizerHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_RandomizerHandler) );
+	return pHandler.GetTotalItemCount(asItemType);
+}

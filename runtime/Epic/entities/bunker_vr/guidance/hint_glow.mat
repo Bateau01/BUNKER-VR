@@ -1,0 +1,15 @@
+<Material>
+    <Main Type="translucent" DepthTest="true" UseAlpha="true" PhysicsMaterial="Default" BlendMode="Alpha" />
+    <TextureUnits>
+        <Diffuse File="entities/bunker_vr/guidance/hint_glow.dds" Type="2D" MipMaps="false" Wrap="Clamp" />
+    </TextureUnits>
+    <SpecificVariables>
+        <Var Name="Refraction" Value="false" />
+        <Var Name="AffectedByLightLevel" Value="false" />
+        <Var Name="RimLightMul" Value="0" />
+        <Var Name="FogWeight" Value="0" />
+        <Var Name="AngleFadeActive" Value="false" />
+        <Var Name="SwayActive" Value="false" />
+        <Var Name="AffectedByDepthOfField" Value="false" />
+    </SpecificVariables>
+</Material>

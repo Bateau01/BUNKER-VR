@@ -1,0 +1,5 @@
+// Generated from fingerprinted native lip and channel; local centimetres.
+#pragma once
+namespace bvr {
+inline constexpr Matrix shotgunLoadingMouth164{{1.000000000e+00f,0.000000000e+00f,0.000000000e+00f,1.827744581e+00f,0.000000000e+00f,1.000000000e+00f,0.000000000e+00f,1.261898994e+00f,0.000000000e+00f,0.000000000e+00f,1.000000000e+00f,-1.585229998e-03f,0.000000000e+00f,0.000000000e+00f,0.000000000e+00f,1.000000000e+00f}};
+}

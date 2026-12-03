@@ -1,0 +1,616 @@
+#include "interfaces/Prop_Interface.hps"
+#include "base/Player_Types.hps"
+#include "helpers/helper_props.hps"
+#if BUNKER_VR
+#include "helpers/helper_modules.hps"
+#endif
+#include "custom/helpers/helper_player_custom.hps"
+
+class cScrPropCombinationLock : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    void _Global_BunkerVRLockFront()
+    {
+        // Read-only: the authored screen point and facing normal that the
+        // native CanInteract/OnInteract facing rule uses (regression aid).
+        cMatrixf mtxToWorld = mBaseObj.GetMatrix();
+        cScript_SetGlobalArgVector3f(0, cMath_MatrixMul(mtxToWorld, mvLocalPos));
+        cScript_SetGlobalArgVector3f(1, cMath_MatrixMul(mtxToWorld.GetRotation(), cMath_Vector3Normalize(mvLocalNormal)));
+        cScript_SetGlobalReturnBool(true);
+    }
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+	}
+	
+	//------------------------------------------------------------
+
+	void SetupRollers()
+	{
+		array<tString> vRollerNames;
+		array<tID> vRollerIds;
+		cString_GetStringVec(msRollers, vRollerNames, " ");
+
+		cLuxProp@ pProp = mBaseObj;
+		cMeshEntity@ pMeshEntity = pProp.GetMeshEntity();
+		
+		for(int i =0; i < vRollerNames.size(); ++i)
+		{
+			cSubMeshEntity@ pSubMesh = pMeshEntity.GetSubMeshEntityName(vRollerNames[i]);
+			if(pSubMesh !is null)
+			{
+				vRollerIds.push_back(pSubMesh.GetID());
+			}
+		}
+
+		array<int> vStartFaces;
+		if(!mbRandomStartFaces)
+			cString_GetIntVec(msStartFaces, vStartFaces, " ,;:");
+		else
+		{
+			for(int i = 0; i < vRollerIds.size(); ++i)
+			{
+				vStartFaces.push_back(cMath_RandRectl(0, mlRollerNumberCount));
+			}
+		}
+
+		float fTotalSteps = float(mlRollerNumberCount);
+		float fHalfTotalSteps = fTotalSteps * 0.5;
+		float fStep = cMath_PiMul2 / fTotalSteps;
+
+		for(int i = 0; i < vRollerIds.size(); ++i)
+		{
+			// Update rollers:
+			cSubMeshEntity@ pSubMesh = cLux_ID_SubMeshEntity(vRollerIds[i]);
+
+			if(pSubMesh !is null)
+			{
+				float fFace = cMath_Wrap(vStartFaces[i], -fHalfTotalSteps, fHalfTotalSteps);
+				pSubMesh.SetMatrix(cMath_MatrixMul(pSubMesh.GetLocalMatrix(), cMath_MatrixRotateX(fStep * fFace)));
+			}
+		}
+	}
+
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		//cString_GetStringVec(apVars.GetVarString("RollerSubmeshes", ""), mvRollers, " ");
+		msRollers = apVars.GetVarString("RollerSubmeshes", "");
+		mlRollerNumberCount = apVars.GetVarInt("RollerNumberCount", 0);
+		
+		///////////////////////////
+		// Instance variables
+		msCombination = apInstanceVars.GetVarString("Combination", "");
+		msStartFaces = apInstanceVars.GetVarString("RollerStartFaces", "");
+		mbRandomStartFaces = apInstanceVars.GetVarBool("RandomStartFaces", false);
+
+		msDoorEntity = apInstanceVars.GetVarString("DoorEntity", "");
+
+		mvLocalPos = apInstanceVars.GetVarVector3f("Position", cVector3f(0, 0, 0))*mBaseObj.GetOnLoadScale();
+		mvLocalNormal = apInstanceVars.GetVarVector3f("Normal", cVector3f(0, 0, 1));
+		mfCameraDistance = apInstanceVars.GetVarFloat("TargetCameraDistance", 1)*mBaseObj.GetOnLoadScale().y;
+
+		mbAllowInteraction = apInstanceVars.GetVarBool("AllowInteraction", true);
+		
+		msUnlockCallback = apInstanceVars.GetVarString("UnlockCallback", "");
+		
+		msPlayerPosEntity = apInstanceVars.GetVarString("PlayerPosEntity", "");
+		mfFOV = cMath_ToRad(apInstanceVars.GetVarFloat("VerticalFOV", 70));
+
+		mBaseObj.SetGuiSetUseInput(mbAllowInteraction);
+		SetupRollers();
+#if BUNKER_VR
+        if(mBaseObj.GetFileName()=="entities/bunker/gameplay/combination_lock/combination_lock.ent")mBaseObj.SetAutoSleep(false);
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+#if BUNKER_VR
+    // The four rollers share an X axis. Extents come from combination_lock.dae in
+    // model metres. Work in its non-rotating frame so rotating a digit cannot move its zone.
+    [nosave] array<int> mvBVRFingerRoller(2,-1);
+    [nosave] array<float> mvBVRFingerY(2,0.f);
+    [nosave] array<float> mvBVRRollerHandY(2,0.f);
+    [nosave] uint64 mlBVRLockEpoch=0;
+    [nosave] uint64 mlBVRFingerCallbackEpoch=0;   // R88i: the native interact callback ran for this session
+    [nosave] array<bool> mvBVRMovingDigit(4,false);
+    [nosave] array<tString> mvBVRRollerNames;
+    [nosave] uint mlBVRLitRollers=0;
+    [nosave] int mlBVRPendingTurnClicks=0;        // R88i sound audit: one native turn click per crossed face
+    [nosave] float mfBVRTurnClickTimer=0.f;
+    void BunkerVRDialHighlight(uint wanted)
+    {
+        if(wanted==mlBVRLitRollers)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null){mlBVRLitRollers=0;return;}
+        for(uint i=0;i<mvBVRRollerNames.size();++i){
+            uint bit=uint(1)<<i;
+            if(((wanted^mlBVRLitRollers)&bit)==0)continue;
+            cSubMeshEntity@ digit=mesh.GetSubMeshEntityName(mvBVRRollerNames[i]);
+            if(digit is null){mlBVRLitRollers&=~bit;continue;}
+            if((wanted&bit)==0){
+                digit.SetCustomMaterial(null,true);
+                mlBVRLitRollers&=~bit;
+            }else if(digit.GetCustomMaterial() is null){
+                cMaterial@ lit=cResources_CreateMaterial("entities/bunker_vr/hud/vr_lock_digit.mat");
+                if(lit !is null){digit.SetCustomMaterial(lit,true);mlBVRLitRollers|=bit;}
+            }
+        }
+    }
+    void BunkerVRFingerRollers(float dt)
+    {
+        if(!cLux_VR_MotionControlsActive()){BunkerVRDialHighlight(0);return;}
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(mlBVRLockEpoch!=epoch || !cLux_VR_InteractionEnabled() ||
+            cLux_GetPlayer().GetCurrentStateId()!=ePlayerState_Normal ||
+            !mBaseObj.IsActive() || mBaseObj.GetInteractionDisabled())
+        {
+            mvBVRFingerRoller[0]=-1;mvBVRFingerRoller[1]=-1;mlBVRPendingTurnClicks=0;
+            BunkerVRDialHighlight(0);mlBVRLockEpoch=epoch;
+            return;
+        }
+        if(mBaseObj.GetFileName()!="entities/bunker/gameplay/combination_lock/combination_lock.ent")return;
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        if(body is null)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        // Its static case is a child of Body_1. The mesh container can be at
+        // the world origin while its case and rollers are on the locker.
+        cSubMeshEntity@ housing=mesh is null?null:mesh.GetSubMeshEntityName("lp");
+        if(housing is null)return;
+        cMatrixf frame=housing.GetWorldMatrix();
+        if((frame.GetTranslation()-cLux_GetPlayer().GetCamera().GetPosition()).SqrLength()>2.25f){
+            mvBVRFingerRoller[0]=-1;mvBVRFingerRoller[1]=-1;
+            BunkerVRDialHighlight(0);if(mvBVRMovingDigit.find(true)<0){mlBVRPendingTurnClicks=0;return;}
+        }
+        if(mvBVRRollerNames.size()==0)cString_GetStringVec(msRollers,mvBVRRollerNames," ");
+        if(mvBVRRollerNames.size()!=4 || mlRollerNumberCount!=10)return;
+        float step=cMath_PiMul2/float(mlRollerNumberCount);
+        bool permitted=CanInteract(0,body);
+        bool changed=false;uint litRollers=0;
+        cMatrixf inverse=cMath_MatrixInverse(frame);
+        for(uint side=0;side<2;++side)
+        {
+            cVector3f tip,wrist;
+            // R87 (left-hand parity): a VR hand is busy when it shows the native left-slot item (the
+            // lantern: VR_LanternSide) or the native right-slot item (VR_ItemSide, 1 when not side-routed),
+            // not by native slot = VR hand (that refused a free left hand while the right held the lantern).
+            bool leftSlot=Item_GetHeldType(eItemHandlerHand_Left)!="",rightSlot=Item_GetHeldType(eItemHandlerHand_Right)!="";
+            uint leftSlotHand=Item_GetHeldType(eItemHandlerHand_Left)=="DynamoLantern"?cLux_VR_LanternSide(epoch):0;
+            // Guns are not side-routed (VR_ItemSide stays 1): a revolver or shotgun occupies its physical hand.
+            tString rightType=Item_GetHeldType(eItemHandlerHand_Right);
+            uint rightSlotHand=cLux_VR_ItemSide(epoch);
+            if(rightType=="Gun" || rightType=="Shotgun")
+            {
+                uint gunHand=cLux_VR_GunPhysicalHand(epoch,rightType=="Gun"?0:1);
+                rightSlotHand=gunHand<2?gunHand:1;
+            }
+            if(cLux_VR_HeldGripTicket(epoch,side)!=0 ||
+                (leftSlot && leftSlotHand==side) || (rightSlot && rightSlotHand==side) ||
+                !cLux_VR_IndexPad(epoch,side,tip) || !cLux_VR_HandZonePoint(epoch,side,0,wrist))
+            { mvBVRFingerRoller[side]=-1;continue; }
+            cVector3f local=cMath_MatrixMul(inverse,tip);
+            cVector3f hand=cMath_MatrixMul(inverse,wrist);
+            // A free fingertip approaching from the front can meet the metal
+            // between updates. Give the renderer the mounted case frame;
+            // the displayed pad only moves outward when it enters a digit.
+            if(hand.z>local.z && local.z>0.f && local.z<.09f &&
+               cMath_Abs(local.x)<.046f && cMath_Abs(local.y)<.04f)
+                cLux_VR_RollerCase(epoch,side,frame);
+            // Measure the visible index pad relative to the fixed housing.
+            // Its authored collision box ends at z=.03672 in this space.
+            bool atFace=local.z>.021f && local.z<.049f && cMath_Abs(local.y)<.031f;
+            int roller=-1;
+            for(int i=0;atFace && i<4;++i)
+                if(cMath_Abs(local.x-(-.025963f+.017334f*i))<.0084f){roller=i;break;}
+            if(!permitted || (side==1 && roller==mvBVRFingerRoller[0]))roller=-1;
+            cSubMeshEntity@ digit=roller<0?null:mesh.GetSubMeshEntityName(mvBVRRollerNames[roller]);
+            if(digit !is null)litRollers|=uint(1)<<uint(roller);
+            if(digit is null || mvBVRFingerRoller[side]!=roller){
+                // R88i (audit: dialling with a fingertip never ran the lock's PlayerInteractCallback, which the engine
+                // fires inside OnInteract for the keypad route; officer_hub OnInteract_CombinationLock sets
+                // mbPlayerExploredLockers, which gates the scripted Beast emerge): the first permitted roller touch
+                // runs it once per lock and session. Every combination lock in the game data that has a callback uses
+                // OnInteract_CombinationLock with auto-remove false (idempotent natively: it runs on each interaction).
+                if(digit !is null && mlBVRFingerCallbackEpoch!=epoch && mBaseObj.HasPlayerInteractCallback())
+                {
+                    mlBVRFingerCallbackEpoch=epoch;
+                    cLuxMap@ map=cLux_GetCurrentMap();
+                    tString callback="void OnInteract_CombinationLock(const tString &in)";
+                    if(map !is null && map.ScriptMethodExists(callback) && map.ScriptPrepare(callback))
+                    {
+                        map.SetArgString(0,mBaseObj.GetName());map.ScriptExecute();
+                        LogNewLine("BunkerVR finger dial: native interact callback for "+mBaseObj.GetName());
+                    }
+                }
+                mvBVRFingerRoller[side]=roller;mvBVRFingerY[side]=local.y;mvBVRRollerHandY[side]=hand.y;continue;
+            }
+            float travel=local.y-mvBVRFingerY[side],drag=hand.y-mvBVRRollerHandY[side];
+            if(cMath_Abs(drag)>cMath_Abs(travel))travel=drag;
+            mvBVRFingerY[side]=local.y;mvBVRRollerHandY[side]=hand.y;
+            // R88l (rate neutral): the jump guard is a speed, 2.7 m/s (the 60 Hz baseline's .045 m per update),
+            // not a per-update distance that dropped the same swipe at 60 Hz and accepted it at 120 Hz.
+            if(cMath_Abs(travel)>2.7f*dt || cMath_Abs(travel)<.00001f)continue;
+            float angle=cMath_MatrixToEulerAngles(digit.GetLocalMatrix()).x;
+            // Sixteen millimetres of finger travel advances one digit.
+            float delta=-travel*step/.016f;
+            digit.SetMatrix(cMath_MatrixMul(digit.GetLocalMatrix(),cMath_MatrixRotateX(delta)));
+            mvBVRMovingDigit[roller]=true;
+            // R88i sound audit: native CombinationScroll plays one turn click per digit step, at most one step per
+            // 1/60 s (fScrollFrequency). A fast swipe can cross up to three faces in one update (delta capped at
+            // .045 m = 2.8 steps); queue one click per crossed face instead of one per update.
+            float crossed=cMath_Abs(cMath_Floor((angle+delta)/step+.5f)-cMath_Floor(angle/step+.5f));
+            if(crossed>.5f){
+                mlBVRPendingTurnClicks+=int(crossed+.5f);
+                changed=true;
+            }
+        }
+        mfBVRTurnClickTimer-=dt;
+        if(mlBVRPendingTurnClicks>0 && mfBVRTurnClickTimer<=0.f){
+            Sound_CreateAtEntity("Sound_CombinationLock_Turn","level_entity_shared/doors/combination_lock/turn",mBaseObj.GetName(),1.f,false);
+            --mlBVRPendingTurnClicks;mfBVRTurnClickTimer=1.f/60.f;
+        }
+        BunkerVRDialHighlight(litRollers);
+        for(int i=0;i<4;++i){
+            if(!mvBVRMovingDigit[i] || mvBVRFingerRoller.find(i)>=0)continue;
+            cSubMeshEntity@ digit=mesh.GetSubMeshEntityName(mvBVRRollerNames[i]);
+            if(digit is null)continue;
+            float angle=cMath_MatrixToEulerAngles(digit.GetLocalMatrix()).x;
+            float remaining=cMath_Floor(angle/step+.5f)*step-angle;
+            float advance=cMath_Clamp(remaining,-dt*6.f,dt*6.f);
+            digit.SetMatrix(cMath_MatrixMul(digit.GetLocalMatrix(),cMath_MatrixRotateX(advance)));
+            if(advance==remaining){mvBVRMovingDigit[i]=false;changed=true;}
+        }
+        if(changed && permitted){
+            array<tString>@ names=mvBVRRollerNames;
+            cSubMeshEntity@ digit=null;float angle=0;
+            // Decode the actual visible faces using the native lock's rule.
+            array<int> code;
+            cString_GetIntVec(msCombination,code," ,;:");
+            if(code.size()!=names.size())return;
+            tString matchedCode="";
+            for(uint i=0;i<names.size();++i)
+            {
+                @digit=mesh.GetSubMeshEntityName(names[i]);
+                if(digit is null)return;
+                angle=cMath_MatrixToEulerAngles(digit.GetLocalMatrix()).x;
+                int face=int(cMath_Wrap(cMath_Floor((angle+step*.5f)/step),0,mlRollerNumberCount));
+                if(face!=code[i])return;
+                matchedCode+=code[i];
+            }
+            BunkerVRDialHighlight(0);
+            // Dispatch the same unlock path as the native combination state.
+            cScript_SetGlobalArgID(0,mBaseObj.GetID());
+            cScript_SetGlobalArgString(1,matchedCode);
+            cScript_SetGlobalArgString(2,msUnlockCallback);
+            cScript_SetGlobalArgString(3,msDoorEntity);
+            cScript_SetGlobalArgBool(4,mbOpenDoorEntityOnUnlock);
+            cScript_RunGlobalFunc("State_Interact_CombinationLock","","_Global_BunkerVRUnlockDigits");
+            return;
+        }
+    }
+
+#endif
+	void OnUpdate(float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRFingerRollers(afTimeStep);
+#endif
+	}
+	
+	//------------------------------------------------------------
+	/*
+	void OnPostUpdate(float afTimeStep)
+	{
+	
+	}
+	*/
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/*bool OnUpdateAutoSleep()
+	{
+		return true;
+	}*/
+		
+	//------------------------------------------------------------
+	
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(iPhysicsBody@ apBodyHit, const cVector3f&in avOrigin, const cVector3f&in avHitPos, cLuxDamageProperties@ apDamageProps)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody @apBody, iPhysicsBody @apCollideBody, cPhysicsContactData&in apContactData)
+	{
+	
+	}
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// COMBINATIONLOCK SPECIFIC ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetCombination(int alX)
+	{
+		tString sCombination = cString_ToString(alX, 4);
+		msCombination = "";
+		for (uint i = 0; i < sCombination.length(); i++) 
+		{
+			msCombination += cString_Sub(sCombination, i, 1);
+			//msCombination += sCombination[i];
+			if (i == sCombination.length() - 1) break;
+			
+			msCombination += " ";
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{
+		if (mbAllowInteraction==false)
+			return false;
+
+		//TODO: Fix so that the door type is taken into account.
+		if(!SwingDoor_GetLocked(msDoorEntity) && !SwingDoor_GetBlocked(msDoorEntity))
+			return false;
+			
+		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
+		if(pCharBody.IsOnGround() == false) return false;
+					
+		///////////////////////////////////
+		// Get screen position and normal
+		cMatrixf mtxToWorld = GetBase().GetMatrix();		
+		cVector3f vPosition = cMath_MatrixMul(mtxToWorld, mvLocalPos);
+		cVector3f vNormal = cMath_MatrixMul(mtxToWorld.GetRotation(), cMath_Vector3Normalize(mvLocalNormal));
+				
+		////////////////
+		// The player must face and see the screen to activate it
+		cVector3f vScreenToCam = cMath_Vector3Normalize(cLux_GetPlayer().GetCamera().GetPosition() - vPosition);
+		float fDot = cMath_Vector3Dot(vNormal, vScreenToCam);
+		if(fDot < 0) return false;
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{
+		///////////////////////////////////
+		// Get screen position and normal
+		cMatrixf mtxToWorld = mBaseObj.GetMatrix();
+		cVector3f vPosition = cMath_MatrixMul(mtxToWorld, mvLocalPos);
+		cVector3f vNormal = cMath_MatrixMul(mtxToWorld.GetRotation(), cMath_Vector3Normalize(mvLocalNormal));
+		
+		////////////////
+		// The player must face and see the screen to activate it
+		cVector3f vScreenToCam = cMath_Vector3Normalize(cLux_GetPlayer().GetCamera().GetPosition() - vPosition);
+		float fDot = cMath_Vector3Dot(vNormal, vScreenToCam);
+		
+		if(fDot < 0)
+			return false;
+		
+		///////////////////////////////
+		//Set up the interact state
+		
+		/////////////////////
+		// Fade fov
+		cLux_GetPlayer().FadeCameraFOVTo(mfFOV, 4.0f);
+
+		////////////////////////////////////
+		// Allow interction again
+		mbAllowInteraction = true;
+		
+
+		////////////////////////////////////
+		// Enter combinationlock state
+		
+		cScript_SetGlobalArgID(0, mBaseObj.GetID()); 					// Object ID
+		cScript_SetGlobalArgInt(1, apBody.GetUniqueID()); 				// Body Id
+		cScript_SetGlobalArgVector3f(2, avFocusPos);					// The grab position
+		cScript_SetGlobalArgVector3f(3, vNormal);						// Screen normal
+		cScript_SetGlobalArgVector3f(4, vPosition);						// Screen world position
+		cScript_SetGlobalArgFloat(5, mfCameraDistance);					// Target camera distance from screen
+		cScript_SetGlobalArgString(6, msUnlockCallback);				// Called when the lock is unlocked
+		cScript_SetGlobalArgString(7, msPlayerPosEntity);				// Entity the player should be placed at
+		cScript_SetGlobalArgString(8, msRollers); 						// Roller Sub meshes string
+		cScript_SetGlobalArgString(9, msCombination); 					// Combination
+		cScript_SetGlobalArgString(10, msDoorEntity); 					// The door this is connected to
+		cScript_SetGlobalArgBool(11, mbOpenDoorEntityOnUnlock); 		// If the door should open when unlocked
+		
+
+		cScript_RunGlobalFunc("State_Interact_CombinationLock", "", "SetupCombinationLock");
+	
+		cLux_GetPlayer().ChangeState(ePlayerState_Custom_CombinationLock);
+		
+		cScript_SetGlobalVarBool("CombinationLockAtScreenCenter", cMath_Abs(mvLocalPos.x) <= 0.03f);
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		return eCrossHairState_Examine;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL 
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetAllowInteraction()
+	{
+		mbAllowInteraction = cScript_GetGlobalArgBool(0);
+		mBaseObj.SetGuiSetUseInput(mbAllowInteraction);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetOnGuiFunction()
+	{
+		tString sCallback = cScript_GetGlobalArgString(0);
+		mBaseObj.SetOnGuiFunction(sCallback);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetEnterCallback()
+	{
+		//msEnterCallback = cScript_GetGlobalArgString(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetLeaveCallback()
+	{
+		//msLeaveCallback = cScript_GetGlobalArgString(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetCombination()
+	{
+		SetCombination(cScript_GetGlobalArgInt(0));
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetOpenDoorOnUnlock()
+	{
+		mbOpenDoorEntityOnUnlock = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		//apSet.DrawFont(tWString("CombinationLock: "+ mBaseObj.GetName()), apFont, cVector3f(5,afStartY,0), cVector2f(14), cColor(1,1) );
+		//afStartY += 14;
+		
+		return afStartY;
+	}
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+
+	tString msDoorEntity;
+	cVector3f mvPadlockAttachPos = 0.f;
+
+	tString msUnlockCallback;
+
+	tString msCombination;
+	tString msStartFaces;
+	bool mbRandomStartFaces;
+	bool mbOpenDoorEntityOnUnlock = true;
+
+	//------------------------------------------------------------
+	
+	[nosave] tString msRollers;
+	[nosave] int mlRollerNumberCount;
+	
+	//------------------------------------------------------------
+
+	[nosave] cVector3f mvLocalPos;
+	[nosave] cVector3f mvLocalNormal;
+	[nosave] float mfCameraDistance;
+	[nosave] float mfFOV;
+	
+	//------------------------------------------------------------
+	
+	bool mbShowMouse;
+	bool mbAllowInteraction;
+	tString msPlayerPosEntity;
+	float mfCacheAtScreenSize;
+	
+	//------------------------------------------------------------
+}	

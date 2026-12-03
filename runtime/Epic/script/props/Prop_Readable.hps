@@ -1,0 +1,551 @@
+#include "interfaces/Prop_Interface.hps"
+#include "base/Player_Types.hps"
+#include "helpers/helper_modules.hps"
+
+#include "custom/helpers/helper_modules_custom.hps"
+#include "helpers/helper_player.hps"
+
+class cScrPropReadable : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    // VR physical readable (SOMA X108). Native permission (CanInteract,
+    // CanBePickedUp, InteractionDisabled, sticky-stuck) stays authoritative.
+    // The authored record runs once; the object then stays a physical prop
+    // that can be held and thrown. Regrab is physical ownership only.
+    [nosave] bool mbBVRPhysicalRead=false;
+    [nosave] int mlBVRRecordCount=0,mlBVRHeldTicks=0;
+    bool BunkerVRReadableCarryable()
+    {
+        return mBaseObj.IsActive() && !mBaseObj.GetInteractionDisabled() && !mbIsHudVersion &&
+            mBaseObj.GetParentType()!=eParentType_StickyStuck && !mBaseObj.GetStaticPhysics() &&
+            mBaseObj.GetBodyNum()==1 && mBaseObj.GetMainBody() !is null;
+    }
+    void _Global_BunkerVRAllowsPhysicalGrab()
+    {
+        // Capability only; CanInteract, live contact and a fresh edge are
+        // checked separately. No authored interaction runs here.
+        cScript_SetGlobalReturnBool(BunkerVRReadableCarryable());
+    }
+    bool BunkerVRCarryReadable(uint64 intent,iPhysicsBody@ body)
+    {
+        tID owner=mBaseObj.GetID(),bodyID=body.GetID();
+        // Detach from an authored parent (drawer, shelf) before simulation.
+        mBaseObj.RemoveEntityAttachment();
+        if(body.GetMass()<.05f)body.SetMass(.2f);
+        body.SetGravity(true);
+        body.SetCollideCharacter(false);
+        body.Enable();
+        mBaseObj.SetSaveDataIsUpdated(true);
+        mbBVRPhysicalRead=true;
+        // R24 #16 (user: "the string should disappear on grab, leaving only the
+        // tag"): the *_withstring dog tags carry the string as their own
+        // submeshes (string, string_shadow); taken, only the tag remains.
+        // Display only, applied at every grab (a reload may show it again until then).
+        if(mBaseObj.GetMeshEntity() !is null)
+        {
+            array<tString> strings={"string","string_shadow"};
+            for(uint s=0;s<strings.length();++s)
+            {
+                cSubMeshEntity@ sub=mBaseObj.GetMeshEntity().GetSubMeshEntityName(strings[s]);
+                if(sub !is null)sub.SetVisible(false);
+            }
+        }
+        @body=cLux_ID_Body(bodyID);
+        if(body is null || !cLux_VR_GrabIntentMatches(intent,body)){cLux_VR_CancelGrabIntent(intent);return false;}
+        if(!cLux_VR_StartPhysicalGrab(intent,body))return false;
+        @body=cLux_ID_Body(bodyID);
+        if(cLux_ID_Prop(owner) is null || body is null || !cLux_VR_GrabIntentMatches(intent,body))return false;
+        if(mBaseObj.GetParentType()==eParentType_Sticky)
+            cScript_RunGlobalFunc(mBaseObj.GetParentName(),"","_Global_BodyIsInteractedWith");
+        @body=cLux_ID_Body(bodyID);
+        if(cLux_ID_Prop(owner) is null || body is null || !cLux_VR_GrabIntentMatches(intent,body))return false;
+        return cLux_VR_AcceptPhysicalGrab(intent,body);
+    }
+    bool BunkerVRRemoteNoteAllowed()
+    {
+        if(!mbCanBePickedUp || !BunkerVRReadableCarryable())return false;
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        return body.GetJointNum()==0 && mBaseObj.CanInteract(0,body);
+    }
+    void _Global_BunkerVRRemoteNoteAllowed()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRRemoteNoteAllowed());
+    }
+    void _Global_BunkerVRBeginRemoteNote()
+    {
+        uint side=uint(cScript_GetGlobalArgInt(0));
+        cScript_SetGlobalReturnBool(false);
+        if(side>1 || !BunkerVRRemoteNoteAllowed())return;
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        if(body is null || body.GetMass()!=0.f ||
+           !cLux_VR_RemotePullBegin(cLux_VR_GetEpoch(),side,body,true))return;
+        // Reserve the initiating grip before releasing the paper from its support.
+        // Journal, voice and map callbacks still belong to the ordinary physical catch.
+        mBaseObj.RemoveEntityAttachment();
+        body.SetMass(.2f);
+        body.SetGravity(true);
+        body.Enable();
+        mBaseObj.SetSaveDataIsUpdated(true);
+        cScript_SetGlobalReturnBool(true);
+    }
+    void _Global_BunkerVRReadableProbe()
+    {
+        // Read-only troubleshooting/regression view of the native record.
+        cScript_SetGlobalArgString(0,msReadableID);
+        cScript_SetGlobalArgInt(1,mlBVRRecordCount);
+        cScript_SetGlobalArgBool(2,mbIsPhoto?false:Sketchbook_GetHasNote(msReadableID));
+        cScript_SetGlobalReturnBool(mbIsRead);
+    }
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		///////////////////////////////////
+		// Type vars
+		msReadableID = apVars.GetVarString("ID", "");
+		
+		msOpenEntityFile = apVars.GetVarString("OpenEntityFile", "");
+		if (msOpenEntityFile == "") 
+			msOpenEntityFile = GetBase().GetFileName();
+		mfDistanceFromCamera = apVars.GetVarFloat("DistanceFromCamera", 0.3f);
+		mfYStartOffset = apVars.GetVarFloat("YStartOffset", -0.5f);
+		msOpenSound = apVars.GetVarString("OpenSound", "");
+		msCloseSound = apVars.GetVarString("CloseSound", "");
+		msPageTurnSound = apVars.GetVarString("PageTurnSound", "");
+		msHighResMaterial = apVars.GetVarString("HighResMaterial", "");
+		mfNoteScale = apVars.GetVarFloat("PopUpScale", 1.0f);
+		mfNoteYOffs = apVars.GetVarFloat("PopUpYOffset", 0.0f);
+
+		///////////////////////////////////
+		// Instance vars
+		mfFOV = cMath_ToRad(apInstanceVars.GetVarFloat("VerticalFOV", 70));
+
+		//Overwrites the LoadVariables if these have values.
+		if(apInstanceVars.GetVarString("ID", "") != "")
+			msReadableID = apInstanceVars.GetVarString("ID", "");
+			
+		if(apInstanceVars.GetVarString("OpenEntityFile", "") != "")
+			msOpenEntityFile = apInstanceVars.GetVarString("OpenEntityFile", GetBase().GetFileName());
+		
+		msCloseCallback = apInstanceVars.GetVarString("CloseCallback", "");
+		
+		mfNoteScale = mfNoteScale*apInstanceVars.GetVarFloat("PopUpScale", 1.0f);
+		mfNoteYOffs = mfNoteYOffs+apInstanceVars.GetVarFloat("PopUpYOffset", 0.0f);
+		
+		mbCanBePickedUp = apInstanceVars.GetVarBool("CanBePickedUp", true);
+		mbIsLockerItem = apInstanceVars.GetVarBool("IsLockerItem", false);
+		mbIsPhoto = apInstanceVars.GetVarBool("IsPhoto", false);
+		
+		// Turn off any effects. This is to remove illumination which might have
+		// been added in the .mat file. It's turned on again when the prop is
+		// popped up to be read, and turned off when put back in-level.
+		mBaseObj.SetEffectsActive(false,false);
+
+		if (mBaseObj.GetBaseMaterial() !is null) 
+		{
+			if (mBaseObj.GetBaseMaterial().GetForceFullScaleTextures() == false)
+			{
+				//////
+				// Readables should use materials that force fullscale textures
+				Warning("Prop_Readable '"+mBaseObj.GetName()+"' with base material '"+mBaseObj.GetBaseMaterial().GetName()+"' doesn't force full scale textures");
+			}
+		}
+
+		/////////////
+		// Preload open file
+		cLux_PreloadEntity(msOpenEntityFile);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnUpdate(float afTimeStep)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/*bool OnUpdateAutoSleep()
+	{
+		return true;
+	}*/
+		
+	//------------------------------------------------------------
+	
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(iPhysicsBody@ apBodyHit, const cVector3f&in avOrigin, const cVector3f&in avHitPos, cLuxDamageProperties@ apDamageProps)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+	}
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody @apBody, iPhysicsBody @apCollideBody, cPhysicsContactData&in apContactData)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{		
+		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
+
+		bool bCanInteract = (cLux_GetPlayer().GetCurrentStateName() == "State_InteractiveCutsceneAnimation") ? true : pCharBody.IsOnGround();
+		
+		return bCanInteract;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{
+#if BUNKER_VR
+        uint64 bvrIntent=cLux_VR_GrabIntentForOwner(mBaseObj);
+        if(bvrIntent!=0)
+        {
+            if(!mbCanBePickedUp || !BunkerVRReadableCarryable() || apBody !is mBaseObj.GetMainBody())
+            {cLux_VR_CancelGrabIntent(bvrIntent);return false;}
+            tID bvrBody=apBody.GetID();
+            if(!mbIsRead)
+            {
+                // Authored pickup record (this OnInteract below), once.
+                Hint_StopHint();
+                if (mbIsPhoto)
+                {
+                    Sketchbook_AddPhotoByID(msReadableID);
+                    Hint_ShowHint_Hold("Hints", "HintPhotos", true, 1.5f, true, 15.f, true, true);
+                }
+                else
+                {
+                    Sketchbook_AddNoteByID(msReadableID);
+                    Hint_ShowHint_Hold("Hints", "HintNotes", true, 1.5f, true, 15.f, true, true);
+                }
+                mbIsRead = true;
+                ++mlBVRRecordCount;
+                iScrSketchbookUIHandler_Interface @bvrSketchbook = cast<iScrSketchbookUIHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_SketchbookUIHandler) );
+                if (bvrSketchbook !is null)
+                {
+                    if (mbIsPhoto == false) bvrSketchbook.NotifyNewNote();
+                    else bvrSketchbook.NotifyNewPhoto();
+                }
+                iScrItemHandler_Interface@ bvrItems = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+                if (bvrItems !is null)
+                    bvrItems.StartPickUpGuiAnimation(mbIsPhoto ? "inventory/photos/photo_icon.dds" : "inventory/items/inventory_item_note.dds", "");
+                // Natively the note vanishes, so its map interact callback can
+                // fire only once; a physical regrab must not replay it.
+                mBaseObj.SetPlayerInteractCallback("", false);
+                mBaseObj.SetSaveDataIsUpdated(true);
+            }
+            @apBody=cLux_ID_Body(bvrBody);
+            if(apBody is null){cLux_VR_CancelGrabIntent(bvrIntent);return false;}
+            return BunkerVRCarryReadable(bvrIntent,apBody);
+        }
+#endif
+		if(!mbCanBePickedUp)
+			return false;
+			
+		Hint_StopHint();
+		
+		///////////////////////
+		// Pickup readable and skip read state
+		if (mbIsPhoto)
+		{
+			Sketchbook_AddPhotoByID(msReadableID);
+			Hint_ShowHint_Hold("Hints", "HintPhotos", true, 1.5f, true, 15.f, true, true);
+		}
+		else
+		{
+			Sketchbook_AddNoteByID(msReadableID);
+			Hint_ShowHint_Hold("Hints", "HintNotes", true, 1.5f, true, 15.f, true, true);
+		}
+
+		mbIsRead = true;
+		GetBase().SetActive(false);
+		
+		//////////////////
+		// Draw pickup gui
+		iScrSketchbookUIHandler_Interface @pSketchbookHandler = cast<iScrSketchbookUIHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_SketchbookUIHandler) );
+		if (pSketchbookHandler !is null)
+		{
+			if (mbIsPhoto == false)
+				pSketchbookHandler.NotifyNewNote();
+			else
+				pSketchbookHandler.NotifyNewPhoto();
+		}
+			
+		iScrItemHandler_Interface@ pItemHandler = cast<iScrItemHandler_Interface>( cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler) );
+		tString sIcon = mbIsPhoto ? "inventory/photos/photo_icon.dds" : "inventory/items/inventory_item_note.dds";
+		if (pItemHandler !is null)
+			pItemHandler.StartPickUpGuiAnimation(sIcon, "");
+
+		return false;
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		if(!mbCanBePickedUp)
+			return eCrossHairState_PickUpForbidden;
+			
+		return eCrossHairState_PickUp;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnReadableOpened()
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnReadableClosed()
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	// Callback from Readable state
+	void _Global_OnItemRead()
+	{
+		mbIsRead = true;
+		GetBase().SetActive(false);
+	}
+		
+	//------------------------------------------------------------
+	
+	void _Global_SetCloseCallback()
+	{
+		msCloseCallback = cScript_GetGlobalArgString(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetOpenEntityFile()
+	{
+		tString sNewEntityFile = cScript_GetGlobalArgString(0);
+		if (msOpenEntityFile == sNewEntityFile)
+			return;
+		
+		if (mpOpenEntity != null)
+		{
+			cLux_GetCurrentMap().DestroyEntity(mpOpenEntity);
+			@mpOpenEntity = null;
+		}
+		
+		msOpenEntityFile = sNewEntityFile;
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanBeHighlighted()
+	{
+		cScript_SetGlobalReturnBool(mbIsRead == false && mBaseObj.IsInteractedWith()==false && mbIsHudVersion==false);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetIsPhoto()
+	{
+		cScript_SetGlobalReturnBool(mbIsPhoto);
+	}
+	
+	//------------------------------------------------------------
+	
+	
+	void _Global_SetIsHudVersion()
+	{
+		mbIsHudVersion = true;
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetEntries()
+	{
+		msTextCategory = cScript_GetGlobalArgString(0);
+		msFrontTextEntry = cScript_GetGlobalArgString(1);
+		msBackTextEntry = cScript_GetGlobalArgString(2);
+		msTitleEntry = cScript_GetGlobalArgString(3);
+	}
+
+	//------------------------------------------------------------
+	
+	void _Global_SetCanBePickedUp()
+	{
+		mbCanBePickedUp = cScript_GetGlobalArgBool(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanBePickedUp()
+	{
+		cScript_SetGlobalArgBool(0,mbCanBePickedUp);
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_SetIsLockerItem()
+	{
+		mbIsLockerItem = cScript_GetGlobalArgBool(0);;
+	}
+	
+	//--------------------------------------------------------------
+	
+	void _Global_GetIsLockerItem()
+	{
+		cScript_SetGlobalReturnBool(mbIsLockerItem);
+	}
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnRenderSolid(cRendererCallbackFunctions@ apFunctions)
+	{		
+/*		float fDist = (Player_GetFeetPosition() - mBaseObj.GetPosition()).Length();
+		cColor col = cColor_White*1.6;
+		if (fDist < 10)
+			col = cColor(0, 0, 6+(54*(fDist/10)));
+		apFunctions.GetLowLevelGfx().DrawLine(Player_GetFeetPosition()+cVector3f_Up*0.25, mBaseObj.GetPosition(), col);*/
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	[nosave] tString msReadableID;
+	[nosave] tString msTextCategory;
+	[nosave] tString msFrontTextEntry;
+	[nosave] tString msBackTextEntry;
+	[nosave] tString msTitleEntry;
+	[nosave] tString msVoiceSubject;
+	[nosave] tString msLogIconFile;
+	[nosave] float mfDistanceFromCamera;
+	[nosave] float mfYStartOffset;
+	[nosave] tString msOpenSound;
+	[nosave] tString msCloseSound;
+	[nosave] tString msPageTurnSound;
+	[nosave] tString msCloseCallback;
+	[nosave] tString msHighResMaterial;
+	[nosave] float mfNoteScale;
+	[nosave] float mfNoteYOffs;
+	[nosave] float mfFOV;
+	
+	[nosave] iLuxEntity@ mpOpenEntity;
+	
+	bool mbIsRead=false;
+	bool mbIsHudVersion=false;
+	
+	tString msOpenEntityFile;
+	
+	bool mbCanBePickedUp = true;
+	bool mbIsLockerItem = false;
+	bool mbIsPhoto = false;
+	
+	//------------------------------------------------------------
+	
+		
+}	

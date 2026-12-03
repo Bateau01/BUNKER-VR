@@ -1,0 +1,1595 @@
+#include "player/PlayerState_Interact.hps"
+#include "helpers/helper_player.hps"
+
+#include "helpers/helper_modules.hps"
+
+//------------------------------------------------------------
+
+const float gfPosCorrectionTime = 2.f;
+const bool gbDebugDraw = false;
+
+//------------------------------------------------------------
+
+class iScrPlayerState_Interact_RotateBase : iScrPlayerState_Interact
+{
+#if BUNKER_VR
+    // Native SwingDoor/Lever/Wheel own the body, hinge, lock/blocked/stuck
+    // limits, effects and exit. VR supplies a desired hinge speed from the
+    // initiating controller's movement (SOMA X113 direct hinge-space target).
+    [nosave] bool mbBVRDoor=false;
+    [nosave] int mlBVRMotorState=-1;
+    [nosave] uint mlBVRDoorHand=2;
+    [nosave] uint64 mlBVRDoorEpoch=0;
+    [nosave] cVector3f mvBVRDoorOffset;
+    [nosave] cVector3f mvBVRDoorLocal;
+    [nosave] float mfBVRDoorSpeed=0;
+    [nosave] cVector3f mvBVRDoorPreviousTarget;
+    [nosave] bool mbBVRDoorPreviousTarget=false;
+    // Grip-to-body rigid offset: a grip near the hinge axis (valve hub) has
+    // no lever arm, so the controller's twist about the pin drives instead.
+    [nosave] cMatrixf mBVRDoorGripToBody;
+    [nosave] float mfBVRDoorLastError=0,mfBVRDoorLastRadius=0;
+    // Batch H1: authored grip chosen at grip start from the contact point
+    // (handle/knob/latch, lever end or valve rim); 0 keeps the free hand.
+    [nosave] int mlBVRDoorTool=0;
+    [nosave] int mlBVRDoorReleaseReports=0;
+    // Latch tab overhanging its own frame (locker_metal_half): Henri's fist
+    // may close into that one frame body (user decision 2026-11-09).
+    [nosave] bool mbBVRDoorFrameOverlap=false;
+    // 2026-11-13 authored grips (src/mechanism_grip.h): the custom pose of the
+    // touched handle part (-1: none) and its frame in the gripped body's space,
+    // republished each update in world space while the hold lasts. Visual only.
+    [nosave] int mlBVRGripPose=-1,mlBVRGripMode=0;
+    [nosave] cVector3f mvBVRGripC,mvBVRGripA,mvBVRGripO,mvBVRGripSpan;
+    // R37 U2 row 12 (user: "I can't use both hands on the wheel"; decision: two hands on a wheel
+    // combine SOMA-style, ownership moves when the first hand lets go, the native state stays
+    // alive): a SECOND hand on the same Wheel (SOMA s26n.c H57.56BA). It joins with a fresh grip
+    // on the active wheel without a second OnInteract or state, holds its own anchor and authored
+    // rim grip, contributes its own hinge command (merged with the owner's as a magnitude-weighted
+    // mean), and takes the ownership over when the owner hand lets go (hand-over-hand).
+    [nosave] uint mlBVRDoorHand2=2;
+    [nosave] cVector3f mvBVRDoorOffset2,mvBVRDoorLocal2,mvBVRDoorPreviousTarget2;
+    [nosave] bool mbBVRDoorPreviousTarget2=false;
+    // R88i (audit, 60/120 Hz: velocity and orbit steps were per update; at 120 Hz updates outrun the render-rate
+    // controller samples, so a repeated sample read zero motion and the next one twice the motion, and the hinge
+    // command alternated): per hand, the sample ticket last measured, the time since it, and its measured
+    // velocity / orbit rate, reused while the same sample repeats (at most 50 ms).
+    [nosave] uint64 mlBVRDoorSample=0,mlBVRDoorSample2=0;
+    [nosave] float mfBVRDoorSpan=0,mfBVRDoorSpan2=0,mfBVRDoorRate1=0,mfBVRDoorRate2=0;
+    [nosave] cVector3f mvBVRDoorVelocity;
+    [nosave] cMatrixf mBVRDoorGripToBody2;
+    [nosave] int mlBVRGripPose2=-1,mlBVRGripMode2=0;
+    [nosave] cVector3f mvBVRGripC2,mvBVRGripA2,mvBVRGripO2,mvBVRGripSpan2;
+    [nosave] int mlBVRDoorJoins=0,mlBVRDoorTransfers=0,mlBVRDoorMerged=0;
+    [nosave] float mfBVRDoorSpeed1=0,mfBVRDoorSpeed2=0;   // the last update's per-hand commands (probe)
+    [nosave] int mlBVRDoorDiag=0,mlBVRDoorDiagTick=0;
+    [nosave] float mfBVRDoorPhase=0;[nosave] bool mbBVRDoorRebase=false;
+    [nosave] tID mBVRHingeBraceJoint=tID_Invalid;
+    // R88j (user decision 2026-11-28 "Freeze holds", mechanism grips; hold_freeze.h): held through a headset
+    // input loss (VR_MechanismFrozen) and not yet re-based on the returned controllers.
+    [nosave] bool mbBVRDoorFrozen=false;
+    // Player-capsule verdict for the gripped body, published each update with
+    // VR_DoorHandBody. User decision 2026-11-26 (Alyx behaviour): a swing-door
+    // leaf is never excluded from Henri's body; it stays native-solid and stops
+    // at him. 2 = operable open leaf (unlocked, not blocked, more than 8 deg from
+    // its closed zero hinge angle): solid, and its shallow contact (<= 2 cm) does
+    // not push Henri, so the leaf stops instead of displacing him. 1 = locked,
+    // blocked, closed or unknown: fully native. Levers and wheels: 3 (excluded
+    // moving part; their frames stay solid).
+    // R88 (user on 1817: "panels (like the fusebox panel, etc) and cabinets should also ignore Henri's
+    // collision"; decision: while handled and after release until he has moved away; hiding lockers stay
+    // native): swing-door entities that are a furniture/storage leaf or lid, not a passage door. Listed by
+    // entity file (a folder rule would catch gates and rickety passage doors). They take the mechanism
+    // verdict 3 like drawers: excluded from Henri's capsule only; the hands still collide with them.
+    bool BunkerVRDoorIsPanel(const tString &in file)
+    {
+        array<tString> panels={"entities/bunker/gameplay/fusebox/","entities/bunker/furniture/locker_metal/",
+            "entities/bunker/storage/lockbox/","entities/arabic_fort/furniture/arab_cabinet/",
+            "entities/arabic_fort/special/02_04_elevator_winch/lq_elevator_winch_lid","entities/archaeology/personal/herbert_trunk/",
+            "entities/cistern/storage/","entities/french_colonization/furniture/arsenal_wall_locker/",
+            "entities/french_colonization/furniture/french_dresser_two_door/","entities/french_colonization/furniture/locker_medical/",
+            "entities/french_colonization/gameplay/sulfur_stove/","entities/french_colonization/storage/",
+            "entities/nonexclusive/gameplay/player_radio/","entities/nonexclusive/storage/crate_wooden/",
+            "entities/roman/storage/","entities/survivors/storage/","entities/tribal/storage/"};
+        tString f=cString_ToLowerCase(file);
+        for(uint i=0;i<panels.length();++i)if(cString_GetFirstStringPos(f,panels[i])==0)return true;
+        return false;
+    }
+    uint BunkerVRDoorCapsuleVerdict()
+    {
+        cLuxProp@ prop=cLux_ID_Prop(mPropID);
+        if(prop is null)return 1;
+        if(prop.GetClassName()!="cScrPropSwingDoor")return 3;
+        if(BunkerVRDoorIsPanel(prop.GetFileName()))return 3;
+        bool previous=cScript_GetGlobalReturnBool();
+        cScript_SetGlobalReturnBool(true);
+        cScript_RunGlobalFunc(prop.GetName(),"cScrPropSwingDoor","_Global_GetLocked");
+        bool locked=cScript_GetGlobalReturnBool();
+        cScript_SetGlobalReturnBool(true);
+        cScript_RunGlobalFunc(prop.GetName(),"cScrPropSwingDoor","_Global_GetBlocked");
+        bool blocked=cScript_GetGlobalReturnBool();
+        cScript_SetGlobalReturnBool(previous);
+        iPhysicsJoint@ joint=cLux_ID_Joint(mJointID);
+        iPhysicsJointHinge@ hinge=joint is null?null:cPhysics_ToJointHinge(joint);
+        if(locked || blocked || hinge is null)return 1;
+        return cMath_Abs(hinge.GetAngle())>.1396263f?2:1;
+    }
+    void BunkerVRDoorBraceEnd()
+    {
+        if(mBVRHingeBraceJoint==tID_Invalid)return;
+        cLux_VR_ClearHingeBrace(mlBVRDoorEpoch,mBVRHingeBraceJoint);
+        mBVRHingeBraceJoint=tID_Invalid;
+    }
+    void BunkerVRDoorBraceRefresh(iPhysicsBody@ body,iPhysicsJoint@ joint)
+    {
+        if(cPhysics_ToJointHinge(joint) is null || joint.GetChildBody() !is body){
+            if(cLux_VR_PhysicalRoundSourceProbe() && mlBVRDoorReleaseReports<4){
+                ++mlBVRDoorReleaseReports;
+                LogNewLine("BunkerVR hinge brace candidate refused: state="+mlBVRMotorState+
+                    " hinge="+(cPhysics_ToJointHinge(joint) !is null)+" child="+(joint.GetChildBody() is body));
+            }
+            BunkerVRDoorBraceEnd();return;
+        }
+        iPhysicsBody@ parent=joint.GetParentBody();
+        // SOMA H57.56BE: duplicate rows fight the stock static-parent Lever.
+        if(mlBVRMotorState==ePlayerState_Lever && parent !is null && parent.GetMass()==0.f){
+            BunkerVRDoorBraceEnd();return;
+        }
+        if(mBVRHingeBraceJoint!=mJointID)BunkerVRDoorBraceEnd();
+        if(cLux_VR_RefreshHingeBrace(mlBVRDoorEpoch,joint,body,parent))mBVRHingeBraceJoint=mJointID;
+    }
+    // Signed angle about the pin from a to b (both relative to the pivot), radians.
+    float BunkerVRDoorOrbitStep(cVector3f a,cVector3f b,const cVector3f &in axis)
+    {
+        a-=axis*cMath_Vector3Dot(axis,a);b-=axis*cMath_Vector3Dot(axis,b);
+        if(a.SqrLength()<.0025f || b.SqrLength()<.0025f)return 0;
+        return cMath_ATan2(cMath_Vector3Dot(axis,cMath_Vector3Cross(a,b)),cMath_Vector3Dot(a,b));
+    }
+    void BunkerVRDoorGripClear()
+    {
+        if(mlBVRGripPose>=0 && mlBVRDoorHand<2)
+            cLux_VR_MechGrip(mlBVRDoorEpoch,mlBVRDoorHand,-1,cVector3f(0),cVector3f(1,0,0),cVector3f(0,1,0),cVector3f(0),0);
+        mlBVRGripPose=-1;
+    }
+    void BunkerVRDoorDropSecond(const tString &in why)
+    {
+        if(mlBVRDoorHand2>1)return;
+        if(mlBVRGripPose2>=0)
+            cLux_VR_MechGrip(mlBVRDoorEpoch,mlBVRDoorHand2,-1,cVector3f(0),cVector3f(1,0,0),cVector3f(0,1,0),cVector3f(0),0);
+        cLux_VR_ClearDoorHand(mlBVRDoorEpoch,mlBVRDoorHand2);
+        if(mlBVRDoorReleaseReports<24)
+        {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR wheel second hand released: hand="+mlBVRDoorHand2+" reason="+why);}
+        mlBVRDoorHand2=2;mlBVRGripPose2=-1;mbBVRDoorPreviousTarget2=false;mbBVRDoorRebase=true;mfBVRDoorPhase=0;
+        mlBVRDoorSample2=0;mfBVRDoorSpan2=0;mfBVRDoorRate2=0;
+    }
+    // Hand-over-hand (SOMA h30_native_use_end): the owner let go while the second hand still holds
+    // the same wheel. Only the bookkeeping owner moves; no ChangeState, no second OnInteract.
+    bool BunkerVRDoorTransfer(const tString &in why)
+    {
+        if(mlBVRDoorHand2>1 || mlBVRDoorEpoch!=cLux_VR_GetEpoch() || !cLux_VR_InteractionEnabled())return false;
+        uint old=mlBVRDoorHand;
+        BunkerVRDoorGripClear();
+        cLux_VR_ClearDoorHand(mlBVRDoorEpoch,old);
+        mlBVRDoorHand=mlBVRDoorHand2;mlBVRDoorHand2=2;
+        mvBVRDoorOffset=mvBVRDoorOffset2;mvBVRDoorLocal=mvBVRDoorLocal2;mBVRDoorGripToBody=mBVRDoorGripToBody2;
+        mvBVRDoorPreviousTarget=mvBVRDoorPreviousTarget2;mbBVRDoorPreviousTarget=mbBVRDoorPreviousTarget2;
+        mlBVRDoorSample=mlBVRDoorSample2;mfBVRDoorSpan=mfBVRDoorSpan2;mfBVRDoorRate1=mfBVRDoorRate2;mvBVRDoorVelocity=cVector3f(0);
+        mlBVRDoorSample2=0;mfBVRDoorSpan2=0;mfBVRDoorRate2=0;
+        mlBVRGripPose=mlBVRGripPose2;mlBVRGripMode=mlBVRGripMode2;
+        mvBVRGripC=mvBVRGripC2;mvBVRGripA=mvBVRGripA2;mvBVRGripO=mvBVRGripO2;mvBVRGripSpan=mvBVRGripSpan2;
+        mlBVRGripPose2=-1;mbBVRDoorPreviousTarget2=false;mbBVRDoorRebase=true;mfBVRDoorPhase=0;
+        ++mlBVRDoorTransfers;
+        if(mlBVRDoorReleaseReports<24)
+        {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR wheel hand-over-hand: from="+old+" to="+mlBVRDoorHand+" reason="+why+" transfers="+mlBVRDoorTransfers);}
+        return true;
+    }
+    // Bounded troubleshooting record of why the VR owner released a hold.
+    void BunkerVRDoorReleaseNote(const tString &in reason)
+    {
+        BunkerVRDoorBraceEnd();
+        BunkerVRDoorGripClear();
+        if(mlBVRDoorReleaseReports>=24)return;
+        ++mlBVRDoorReleaseReports;
+        LogNewLine("BunkerVR door release: reason="+reason+" state="+mlBVRMotorState+" tool="+mlBVRDoorTool);
+    }
+    void _Global_BunkerVRMotorProbe()
+    {
+        // Read-only troubleshooting view of the last motor sample.
+        cScript_SetGlobalArgFloat(0,mfBVRDoorLastError);
+        cScript_SetGlobalArgFloat(1,mfBVRDoorLastRadius);
+        cScript_SetGlobalArgFloat(2,mfRotSpeed);
+        cScript_SetGlobalArgInt(3,mbBVRDoor?mlBVRDoorTool:-1);
+        cScript_SetGlobalArgInt(4,mbBVRDoor?mlBVRGripPose:-1);
+        // R37 U2 row 12: owner hand, second hand (2 = none), hand-over-hand transfers, joins, merged updates.
+        cScript_SetGlobalArgInt(5,mbBVRDoor?int(mlBVRDoorHand):-1);
+        cScript_SetGlobalArgInt(6,mbBVRDoor?int(mlBVRDoorHand2):-1);
+        cScript_SetGlobalArgInt(7,mlBVRDoorTransfers);
+        cScript_SetGlobalArgInt(8,mlBVRDoorJoins);
+        cScript_SetGlobalArgInt(9,mlBVRDoorMerged);
+        cScript_SetGlobalArgFloat(10,mfBVRDoorSpeed1);cScript_SetGlobalArgFloat(11,mfBVRDoorSpeed2);
+        cScript_SetGlobalReturnFloat(mbBVRDoor?mfBVRDoorSpeed:0.f);
+    }
+    // R37 U2 row 12: a fresh grip of the other hand on the active wheel (touch_selection TryJoinWheel).
+    void _Global_BunkerVRDoorJoin()
+    {
+        cScript_SetGlobalReturnBool(false);
+        uint side=uint(cScript_GetGlobalArgInt(0));
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(side>1 || !mbBVRDoor || mlBVRMotorState!=ePlayerState_Wheel || cLux_GetPlayer().GetCurrentStateId()!=ePlayerState_Wheel ||
+           side==mlBVRDoorHand || mlBVRDoorHand2<2 || mPropID!=cScript_GetGlobalArgID(1) || mlBVRDoorEpoch!=epoch)return;
+        cMatrixf grip;float trigger=0,squeeze=0;
+        if(cLux_VR_ControllerFrame(epoch,side,grip,trigger,squeeze)==0 || squeeze<.28f)return;
+        iPhysicsBody@ body=cLux_ID_Body(mBodyID);
+        if(body is null || cLux_ID_Joint(mJointID) is null)return;
+        if(!cLux_VR_DoorHand(epoch,side,mBodyID,body.GetWorldMatrix(),true))return;
+        cVector3f point=cScript_GetGlobalArgVector3f(2);
+        // R37 2b (wheel2 r37e2a trace): a hand whose physical body touches the wheel far from where its
+        // controller is (held back on the near side, 0.48 m away) would anchor its turn on the far side
+        // of the pin: its own motion then commands the opposite way and the merged command stalls. The
+        // joining touch must be at this hand (SOMA's per-hand orbit is the controller's own motion);
+        // otherwise the join waits for a touch where the hand is.
+        float gripToHand=(point-grip.GetTranslation()).Length();
+        if(gripToHand>.15f)
+        {
+            if(mlBVRDoorReleaseReports<24)
+            {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR wheel second hand refused: hand="+side+" touch "+gripToHand+" m from its controller");}
+            return;
+        }
+        mlBVRGripPose2=-1;
+        int bvrGrip=cScript_GetGlobalArgInt(4);
+        if(bvrGrip>=0)
+        {
+            cMatrixf bvrInv=cMath_MatrixInverse(body.GetWorldMatrix());
+            mvBVRGripC2=cMath_MatrixMul(bvrInv,cScript_GetGlobalArgVector3f(5));
+            mvBVRGripA2=cMath_MatrixMul3x3(bvrInv,cScript_GetGlobalArgVector3f(6));
+            mvBVRGripO2=cMath_MatrixMul3x3(bvrInv,cScript_GetGlobalArgVector3f(7));
+            mvBVRGripSpan2=cScript_GetGlobalArgVector3f(8);
+            mlBVRGripPose2=bvrGrip&255;mlBVRGripMode2=bvrGrip>>8;
+        }
+        cLux_VR_DoorHandBody(epoch,side,body);cLux_VR_DoorHandCapsule(epoch,side,BunkerVRDoorCapsuleVerdict());
+        cLux_VR_DoorHandSnap(epoch,side,point);
+        mvBVRDoorLocal2=cMath_MatrixMul(cMath_MatrixInverse(body.GetWorldMatrix()),point);
+        mvBVRDoorOffset2=cMath_MatrixMul(cMath_MatrixInverse(grip),point);
+        mBVRDoorGripToBody2=cMath_MatrixMul(cMath_MatrixInverse(grip),body.GetWorldMatrix());
+        mlBVRDoorHand2=side;mvBVRDoorPreviousTarget2=point;mbBVRDoorPreviousTarget2=true;++mlBVRDoorJoins;mfBVRDoorPhase=0;
+        mlBVRDoorSample2=0;mfBVRDoorSpan2=0;mfBVRDoorRate2=0;mfBVRDoorRate1=0;
+        if(mlBVRDoorReleaseReports<24)
+        {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR wheel second hand joined: hand="+side+" owner="+mlBVRDoorHand+" gripPose="+mlBVRGripPose2+" joins="+mlBVRDoorJoins+" gripToHand="+gripToHand);}
+        cLux_VR_WeaponFeedback(epoch,side,2);
+        cScript_SetGlobalReturnBool(true);
+    }
+    float BunkerVRDoorTwistError(const cMatrixf &in grip,iPhysicsBody@ body,const cVector3f &in axis)
+    {
+        return BunkerVRDoorTwistErrorFor(grip,body,axis,mBVRDoorGripToBody);
+    }
+    float BunkerVRDoorTwistErrorFor(const cMatrixf &in grip,iPhysicsBody@ body,const cVector3f &in axis,const cMatrixf &in gripToBody)
+    {
+        cVector3f u=cMath_Vector3Cross(axis,cVector3f(0,1,0));
+        if(u.SqrLength()<.01f)u=cMath_Vector3Cross(axis,cVector3f(1,0,0));
+        u.Normalize();
+        cMatrixf current=body.GetWorldMatrix();
+        cVector3f local=cMath_MatrixMul3x3(cMath_MatrixInverse(current),u);
+        cVector3f wanted=cMath_MatrixMul3x3(cMath_MatrixMul(grip,gripToBody),local);
+        wanted-=axis*cMath_Vector3Dot(axis,wanted);
+        if(wanted.SqrLength()<.0001f)return 0;
+        wanted.Normalize();
+        return cMath_ATan2(cMath_Vector3Dot(axis,cMath_Vector3Cross(u,wanted)),cMath_Vector3Dot(u,wanted));
+    }
+    void _Global_BunkerVRDoorStart()
+    {
+        cScript_SetGlobalReturnBool(false);
+        uint side=uint(cScript_GetGlobalArgInt(0));
+        int state=cLux_GetPlayer().GetCurrentStateId();
+        // Each state object only accepts its own live interaction; mPropID
+        // equality rejects a stale object whose state is not current.
+        if(side>1 || (state!=ePlayerState_SwingDoor && state!=ePlayerState_Lever &&
+           state!=ePlayerState_Wheel) || mPropID!=cScript_GetGlobalArgID(1))return;
+        cMatrixf grip;float trigger=0,squeeze=0;
+        uint64 epoch=cLux_VR_GetEpoch();
+        // R29: the grab edge already proved the grip (was a second .72 squeeze bar).
+        if(cLux_VR_ControllerFrame(epoch,side,grip,trigger,squeeze)==0 || squeeze<.28f)return;
+        iPhysicsBody@ body=cLux_ID_Body(mBodyID);
+        if(body is null || cLux_ID_Joint(mJointID) is null)return;
+        if(!cLux_VR_DoorHand(epoch,side,mBodyID,body.GetWorldMatrix(),true))return;
+        cVector3f point=cScript_GetGlobalArgVector3f(2);
+        int code=cScript_GetGlobalArgInt(3),tool=code&255;
+        bool handleRegion=tool==25 || tool==26;
+        // R16 user decision (2026-11-11): door, locker and drawer handles,
+        // knobs, levers and switches use SOMA's dynamic finger articulation
+        // (free hand curls closing on the contact), not an authored mechanism
+        // grip. Valve wheels (Wheel state, wheel region) keep Henri's grip.
+        mlBVRDoorTool=(state==ePlayerState_Wheel && tool==26)?26:0;
+        mbBVRDoorFrameOverlap=handleRegion && (code&256)!=0;
+        // 2026-11-13 (user: authored natural poses for door handles, levers and
+        // cabinet latches; supersedes the free-hand part of R16): the touched
+        // handle part's authored grip, kept in the body's space. The live
+        // curl still closes the fingers toward it (decision A-4).
+        mlBVRGripPose=-1;
+        int bvrGrip=cScript_GetGlobalArgInt(4);
+        if(bvrGrip>=0)
+        {
+            cMatrixf bvrInv=cMath_MatrixInverse(body.GetWorldMatrix());
+            mvBVRGripC=cMath_MatrixMul(bvrInv,cScript_GetGlobalArgVector3f(5));
+            mvBVRGripA=cMath_MatrixMul3x3(bvrInv,cScript_GetGlobalArgVector3f(6));
+            mvBVRGripO=cMath_MatrixMul3x3(bvrInv,cScript_GetGlobalArgVector3f(7));
+            mvBVRGripSpan=cScript_GetGlobalArgVector3f(8);
+            mlBVRGripPose=bvrGrip&255;mlBVRGripMode=bvrGrip>>8;
+        }
+        if(mlBVRDoorReleaseReports<24)
+        {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR door start: state="+state+" tool="+mlBVRDoorTool+" gripPose="+mlBVRGripPose+" mode="+mlBVRGripMode);}
+        // The snap's clearance query excludes the gripped body and an authorised
+        // latch frame, so both are published before it (gripm 1104).
+        cLux_VR_DoorHandBody(epoch,side,body);cLux_VR_DoorHandCapsule(epoch,side,BunkerVRDoorCapsuleVerdict());
+        iPhysicsJoint@ startJoint=cLux_ID_Joint(mJointID);
+        if(mbBVRDoorFrameOverlap && startJoint.GetParentBody() !is null)
+            cLux_VR_DoorHandFrame(epoch,side,startJoint.GetParentBody());
+        // Decision A-4 (SOMA jointed grip): the hand snaps at most 3.5 cm onto the
+        // contact, shortened so it never pushes into other geometry.
+        cLux_VR_DoorHandSnap(epoch,side,point);
+        mvBVRDoorLocal=cMath_MatrixMul(cMath_MatrixInverse(body.GetWorldMatrix()),point);
+        mvBVRDoorOffset=cMath_MatrixMul(cMath_MatrixInverse(grip),point);
+        mBVRDoorGripToBody=cMath_MatrixMul(cMath_MatrixInverse(grip),body.GetWorldMatrix());
+        mlBVRDoorEpoch=epoch;mlBVRDoorHand=side;mbBVRDoor=true;mfBVRDoorSpeed=0;mlBVRMotorState=state;mbBVRDoorFrozen=false;
+        mvBVRDoorPreviousTarget=point;mbBVRDoorPreviousTarget=true;
+        mlBVRDoorSample=0;mfBVRDoorSpan=0;mfBVRDoorRate1=0;mvBVRDoorVelocity=cVector3f(0);
+        cLux_VR_WeaponFeedback(epoch,side,2);
+        cScript_SetGlobalReturnBool(true);
+    }
+    // One hand's hinge speed command (SOMA X113 direct hinge-space target; unchanged rule).
+    float BunkerVRDoorHandSpeed(const cMatrixf &in grip,const cVector3f &in anchor,const cVector3f &in target,const cVector3f &in velocity,
+                                iPhysicsBody@ body,iPhysicsJoint@ joint,const cMatrixf &in gripToBody,bool owner)
+    {
+        cVector3f axis=joint.GetPinDir();axis.Normalize();
+        cVector3f a=anchor-joint.GetPivotPoint(),b=target-joint.GetPivotPoint();
+        a-=axis*cMath_Vector3Dot(axis,a);b-=axis*cMath_Vector3Dot(axis,b);
+        if(owner){mfBVRDoorLastRadius=a.Length();mfBVRDoorLastError=0;}
+        float limit=cMath_Min(12.f,mfMoveMaxSpeed);
+        // R37 2b (wheel2): bounded per-hand trace of the wheel command inputs (angles about the
+        // pin from one fixed in-plane reference: controller, anchor, target; error; command).
+        // R88u 1913 (two-leaf locker: the main leaf gripped in the swing state never moved): swing doors traced too.
+        if((mlBVRMotorState==ePlayerState_Wheel || mlBVRMotorState==ePlayerState_SwingDoor) && mlBVRDoorDiag<48 && (mlBVRDoorDiagTick++%8)<2)
+        {
+            ++mlBVRDoorDiag;
+            cVector3f u=cMath_Vector3Cross(axis,cVector3f(0,1,0));if(u.SqrLength()<.01f)u=cMath_Vector3Cross(axis,cVector3f(1,0,0));u.Normalize();
+            cVector3f w=cMath_Vector3Cross(axis,u);
+            cVector3f c=grip.GetTranslation()-joint.GetPivotPoint();
+            LogNewLine("BunkerVR wheel hand trace: owner="+(owner?1:0)+" ctrlDeg="+57.2958f*cMath_ATan2(cMath_Vector3Dot(c,w),cMath_Vector3Dot(c,u))+
+                " anchorDeg="+57.2958f*cMath_ATan2(cMath_Vector3Dot(a,w),cMath_Vector3Dot(a,u))+" targetDeg="+57.2958f*cMath_ATan2(cMath_Vector3Dot(b,w),cMath_Vector3Dot(b,u))+
+                " anchorR="+a.Length()+" targetR="+b.Length()+" ctrlToTarget="+(target-grip.GetTranslation()).Length()+
+                " vel="+velocity.x+","+velocity.y+","+velocity.z+" error="+(cMath_ATan2(cMath_Vector3Dot(axis,cMath_Vector3Cross(a,b)),cMath_Vector3Dot(a,b)))+" omegaPin="+cMath_Vector3Dot(body.GetAngularVelocity(),axis));
+        }
+        if(a.SqrLength()>.0025f && b.SqrLength()>.0025f && mfMoveMaxSpeed>0)
+        {
+            float radius=a.Length();a.Normalize();b.Normalize();
+            float error=cMath_ATan2(cMath_Vector3Dot(axis,cMath_Vector3Cross(a,b)),cMath_Vector3Dot(a,b));
+            if(owner)mfBVRDoorLastError=error;
+            if(cMath_Abs(error)<.0015f)error=0;
+            float omega=cMath_Vector3Dot(velocity,cMath_Vector3Cross(axis,a))/radius;
+            if(cMath_Abs(omega)<.006f || body.GetMass()<=4.f)omega=0;
+            // SOMA GC/GP: position-only on light leaves prevents cabinet
+            // jitter; heavy leaves also follow tangential controller motion.
+            return cMath_Clamp(error*24.f+omega,-limit,limit);
+        }
+        if(mlBVRMotorState==ePlayerState_Wheel && mfMoveMaxSpeed>0)
+        {
+            // Hub grip: no lever arm. Follow the controller's twist only.
+            float error=BunkerVRDoorTwistErrorFor(grip,body,axis,gripToBody);
+            if(cMath_Abs(error)<.0015f)error=0;
+            return cMath_Clamp(error*24.f,-limit,limit);
+        }
+        return 0;
+    }
+    bool BunkerVRDoorPrepare(float dt)
+    {
+        if(!mbBVRDoor)return true;
+        // R88j (user decision 2026-11-28 "Freeze holds", mechanism grips): during a headset input loss (focus,
+        // an inactive controller) the owner hand stays on the door/lever/wheel: no hinge command (the native PID
+        // holds it still), no release, no ChangeState, no native callback. A second wheel hand not kept by the
+        // freeze lets go as before. The hand-collision exclusion of the gripped body is kept.
+        if(mlBVRDoorEpoch==cLux_VR_GetEpoch() && cLux_VR_MechanismFrozen(mlBVRDoorEpoch,mlBVRDoorHand))
+        {
+            if(mlBVRDoorHand2<2 && !cLux_VR_MechanismFrozen(mlBVRDoorEpoch,mlBVRDoorHand2))BunkerVRDoorDropSecond("input-lost");
+            iPhysicsBody@ frozenBody=cLux_ID_Body(mBodyID);
+            if(frozenBody !is null)
+            {
+                cLux_VR_DoorHandBody(mlBVRDoorEpoch,mlBVRDoorHand,frozenBody);
+                if(mlBVRDoorHand2<2)cLux_VR_DoorHandBody(mlBVRDoorEpoch,mlBVRDoorHand2,frozenBody);
+                // R88l: the hinge pivot brace is kept too (keepNativeHingeBrace drops it 100 ms after its last
+                // refresh, so a freeze tore it down and the resume rebuilt it); same refusals as the live path.
+                iPhysicsJoint@ frozenJoint=cLux_ID_Joint(mJointID);
+                if(frozenJoint !is null)BunkerVRDoorBraceRefresh(frozenBody,frozenJoint);
+            }
+            if(!mbBVRDoorFrozen && mlBVRDoorReleaseReports<24)
+            {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR door frozen: state="+mlBVRMotorState+" hand="+mlBVRDoorHand+" hand2="+mlBVRDoorHand2+" (headset input lost; grip kept)");}
+            mbBVRDoorFrozen=true;mfBVRDoorSpeed=0;mfBVRDoorSpeed1=0;mfBVRDoorSpeed2=0;mfBVRDoorPhase=0;
+            mvLookInput=0;mvMoveInput=0;
+            return true;
+        }
+        cMatrixf grip;float trigger=0,squeeze=0;
+        uint64 bvrFrame=cLux_VR_ControllerFrame(mlBVRDoorEpoch,mlBVRDoorHand,grip,trigger,squeeze);
+        bool valid=mlBVRDoorEpoch==cLux_VR_GetEpoch() && cLux_VR_InteractionEnabled() && bvrFrame!=0 && squeeze>=.28f;
+        // R37 U2 row 12: the owner let go (or lost its controller) while the second hand holds the
+        // same wheel: the second hand becomes the owner; the native Wheel state continues.
+        if(!valid && mlBVRDoorHand2<2 && BunkerVRDoorTransfer(bvrFrame==0?"controller-frame":"squeeze"))return BunkerVRDoorPrepare(dt);
+        iPhysicsBody@ body=valid?cLux_ID_Body(mBodyID):null;
+        iPhysicsJoint@ joint=valid?cLux_ID_Joint(mJointID):null;
+        if(body is null || joint is null || cLux_ID_Prop(mPropID) is null)
+        {
+            BunkerVRDoorReleaseNote(mlBVRDoorEpoch!=cLux_VR_GetEpoch()?"epoch":(!cLux_VR_InteractionEnabled()?"interaction":
+                (bvrFrame==0?"controller-frame":(squeeze<.28f?"squeeze="+squeeze:"body-or-joint"))));
+            BunkerVRDoorDropSecond("owner-released");
+            cLux_VR_ClearDoorHand(mlBVRDoorEpoch,mlBVRDoorHand);
+            mbBVRDoor=false;
+            if(mlBVRDoorEpoch==cLux_VR_GetEpoch())cLux_GetPlayer().ChangeState(mlPreviousState);
+            return false;
+        }
+        if(!cLux_VR_DoorHand(mlBVRDoorEpoch,mlBVRDoorHand,mBodyID,body.GetWorldMatrix(),false))
+        {
+            if(mlBVRDoorHand2<2 && BunkerVRDoorTransfer("anchor"))return BunkerVRDoorPrepare(dt);
+            BunkerVRDoorReleaseNote("anchor");
+            cLux_VR_ClearDoorHand(mlBVRDoorEpoch,mlBVRDoorHand);
+            mbBVRDoor=false;cLux_GetPlayer().ChangeState(mlPreviousState);return false;
+        }
+        // The pinned hand stops colliding with this one anchored body only.
+        cLux_VR_DoorHandBody(mlBVRDoorEpoch,mlBVRDoorHand,body);cLux_VR_DoorHandCapsule(mlBVRDoorEpoch,mlBVRDoorHand,BunkerVRDoorCapsuleVerdict());
+        BunkerVRDoorBraceRefresh(body,joint);
+        // H1: the pinned hand closes in Henri's grip only on a handle part.
+        if(mlBVRDoorTool!=0)cLux_VR_SetHandTool(mlBVRDoorEpoch,mlBVRDoorHand,uint(mlBVRDoorTool));
+        if(mlBVRGripPose>=0)
+        {
+            cMatrixf bvrW=body.GetWorldMatrix();
+            bool bvrPublished=cLux_VR_MechGrip(mlBVRDoorEpoch,mlBVRDoorHand,mlBVRGripPose,cMath_MatrixMul(bvrW,mvBVRGripC),
+                cMath_MatrixMul3x3(bvrW,mvBVRGripA),cMath_MatrixMul3x3(bvrW,mvBVRGripO),mvBVRGripSpan,mlBVRGripMode);
+            if(!bvrPublished && mlBVRDoorReleaseReports<24)
+            {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR authored grip publish refused: pose="+mlBVRGripPose+" mode="+mlBVRGripMode+" state="+mlBVRMotorState);}
+        }
+        if(mbBVRDoorFrameOverlap && joint.GetParentBody() !is null)
+            cLux_VR_DoorHandFrame(mlBVRDoorEpoch,mlBVRDoorHand,joint.GetParentBody());
+        cVector3f anchor=cMath_MatrixMul(body.GetWorldMatrix(),mvBVRDoorLocal);
+        cVector3f target=cMath_MatrixMul(grip,mvBVRDoorOffset);
+        if(mbBVRDoorFrozen)
+        {
+            // R88j: the first update with the returned input. The controllers were usually moved or put down
+            // during the loss: each hand's drive offset is re-based where its controller is now (the SOMA EO
+            // re-anchor of a tracking discontinuity), so the mechanism continues from where it stands.
+            mbBVRDoorFrozen=false;
+            mvBVRDoorOffset=cMath_MatrixMul(cMath_MatrixInverse(grip),anchor);
+            mBVRDoorGripToBody=cMath_MatrixMul(cMath_MatrixInverse(grip),body.GetWorldMatrix());
+            mvBVRDoorPreviousTarget=anchor;mbBVRDoorPreviousTarget=true;mfBVRDoorSpeed=0;
+            mlBVRDoorSample=bvrFrame;mfBVRDoorSpan=0;mfBVRDoorRate1=0;mvBVRDoorVelocity=cVector3f(0);
+            if(mlBVRDoorHand2<2)
+            {
+                cMatrixf grip2;float trigger2=0,squeeze2=0;
+                uint64 frame2=cLux_VR_ControllerFrame(mlBVRDoorEpoch,mlBVRDoorHand2,grip2,trigger2,squeeze2);
+                if(frame2!=0)
+                {
+                    cVector3f anchor2=cMath_MatrixMul(body.GetWorldMatrix(),mvBVRDoorLocal2);
+                    mvBVRDoorOffset2=cMath_MatrixMul(cMath_MatrixInverse(grip2),anchor2);
+                    mBVRDoorGripToBody2=cMath_MatrixMul(cMath_MatrixInverse(grip2),body.GetWorldMatrix());
+                    mvBVRDoorPreviousTarget2=anchor2;mbBVRDoorPreviousTarget2=true;mlBVRDoorSample2=frame2;mfBVRDoorSpan2=0;mfBVRDoorRate2=0;
+                }
+                mfBVRDoorPhase=0;
+            }
+            if(mlBVRDoorReleaseReports<24)
+            {++mlBVRDoorReleaseReports;LogNewLine("BunkerVR door resumed: state="+mlBVRMotorState+" hand="+mlBVRDoorHand+" hand2="+mlBVRDoorHand2+" (input back; re-based)");}
+            mvLookInput=0;mvMoveInput=0;
+            return true;
+        }
+        // R37 2b: after a two-hand phase (hand-over or the second hand letting go) the remaining hand's
+        // anchor is re-based where its target is now: the two hands' anchors held a relative offset
+        // the single-hand servo would otherwise snap the wheel to.
+        if(mbBVRDoorRebase){mbBVRDoorRebase=false;mvBVRDoorLocal=cMath_MatrixMul(cMath_MatrixInverse(body.GetWorldMatrix()),target);anchor=target;}
+        cVector3f velocity=0.f;
+        cVector3f prevTarget1=mvBVRDoorPreviousTarget;bool havePrev1=mbBVRDoorPreviousTarget && dt>0;
+        // R88i: a repeated controller sample carries no new motion: keep the last measured velocity.
+        bool fresh1=bvrFrame!=mlBVRDoorSample || !mbBVRDoorPreviousTarget;
+        float span1=mfBVRDoorSpan+dt;
+        if(!fresh1){havePrev1=false;mfBVRDoorSpan=span1;if(span1<=.05f)velocity=mvBVRDoorVelocity;}
+        else if(mbBVRDoorPreviousTarget && dt>0)
+        {
+            cVector3f delta=target-mvBVRDoorPreviousTarget;
+            // SOMA EO: a tracking discontinuity must not kick the hinge.
+            if(delta.SqrLength()>.12f*.12f)
+            {
+                mvBVRDoorOffset=cMath_MatrixMul(cMath_MatrixInverse(grip),anchor);
+                mBVRDoorGripToBody=cMath_MatrixMul(cMath_MatrixInverse(grip),body.GetWorldMatrix());
+                mvBVRDoorPreviousTarget=anchor;mfBVRDoorSpeed=0;
+                mlBVRDoorSample=bvrFrame;mfBVRDoorSpan=0;mfBVRDoorRate1=0;mvBVRDoorVelocity=cVector3f(0);
+                return true;
+            }
+            velocity=delta/span1;
+        }
+        if(fresh1)
+        {
+            mvBVRDoorPreviousTarget=target;mbBVRDoorPreviousTarget=true;
+            mlBVRDoorSample=bvrFrame;mfBVRDoorSpan=0;mvBVRDoorVelocity=velocity;
+        }
+        if((target-anchor).SqrLength()>.6f*.6f)
+        {
+            if(mlBVRDoorHand2<2 && BunkerVRDoorTransfer("reach"))return BunkerVRDoorPrepare(dt);
+            BunkerVRDoorReleaseNote("reach");cLux_VR_ClearDoorHand(mlBVRDoorEpoch,mlBVRDoorHand);mbBVRDoor=false;cLux_GetPlayer().ChangeState(mlPreviousState);return false;
+        }
+        float speed=BunkerVRDoorHandSpeed(grip,anchor,target,velocity,body,joint,mBVRDoorGripToBody,true);
+        mfBVRDoorSpeed1=speed;mfBVRDoorSpeed2=0;
+        // R37 U2 row 12: the second hand on the same wheel (its own anchor, grip and command).
+        if(mlBVRDoorHand2<2)
+        {
+            cMatrixf grip2;float trigger2=0,squeeze2=0;
+            uint64 frame2=cLux_VR_ControllerFrame(mlBVRDoorEpoch,mlBVRDoorHand2,grip2,trigger2,squeeze2);
+            if(frame2==0 || squeeze2<.28f)BunkerVRDoorDropSecond(frame2==0?"controller-frame":"squeeze="+squeeze2);
+            else if(!cLux_VR_DoorHand(mlBVRDoorEpoch,mlBVRDoorHand2,mBodyID,body.GetWorldMatrix(),false))BunkerVRDoorDropSecond("anchor");
+            else
+            {
+                cLux_VR_DoorHandBody(mlBVRDoorEpoch,mlBVRDoorHand2,body);cLux_VR_DoorHandCapsule(mlBVRDoorEpoch,mlBVRDoorHand2,BunkerVRDoorCapsuleVerdict());
+                if(mlBVRDoorTool!=0)cLux_VR_SetHandTool(mlBVRDoorEpoch,mlBVRDoorHand2,uint(mlBVRDoorTool));
+                if(mlBVRGripPose2>=0)
+                {
+                    cMatrixf bvrW=body.GetWorldMatrix();
+                    cLux_VR_MechGrip(mlBVRDoorEpoch,mlBVRDoorHand2,mlBVRGripPose2,cMath_MatrixMul(bvrW,mvBVRGripC2),
+                        cMath_MatrixMul3x3(bvrW,mvBVRGripA2),cMath_MatrixMul3x3(bvrW,mvBVRGripO2),mvBVRGripSpan2,mlBVRGripMode2);
+                }
+                cVector3f anchor2=cMath_MatrixMul(body.GetWorldMatrix(),mvBVRDoorLocal2);
+                cVector3f target2=cMath_MatrixMul(grip2,mvBVRDoorOffset2);
+                cVector3f velocity2=0.f;bool rebased2=false;
+                cVector3f prevTarget2=mvBVRDoorPreviousTarget2;bool havePrev2=mbBVRDoorPreviousTarget2 && dt>0;
+                bool fresh2=frame2!=mlBVRDoorSample2 || !mbBVRDoorPreviousTarget2;   // R88i: as the owner hand
+                float span2=mfBVRDoorSpan2+dt;
+                if(!fresh2){havePrev2=false;mfBVRDoorSpan2=span2;}
+                else if(mbBVRDoorPreviousTarget2 && dt>0)
+                {
+                    cVector3f delta2=target2-mvBVRDoorPreviousTarget2;
+                    if(delta2.SqrLength()>.12f*.12f)
+                    {
+                        mvBVRDoorOffset2=cMath_MatrixMul(cMath_MatrixInverse(grip2),anchor2);
+                        mBVRDoorGripToBody2=cMath_MatrixMul(cMath_MatrixInverse(grip2),body.GetWorldMatrix());
+                        mvBVRDoorPreviousTarget2=anchor2;rebased2=true;
+                        mlBVRDoorSample2=frame2;mfBVRDoorSpan2=0;mfBVRDoorRate2=0;
+                    }
+                    else velocity2=delta2/span2;
+                }
+                if(!rebased2)
+                {
+                    if(fresh2){mvBVRDoorPreviousTarget2=target2;mbBVRDoorPreviousTarget2=true;mlBVRDoorSample2=frame2;mfBVRDoorSpan2=0;}
+                    if((target2-anchor2).SqrLength()>.6f*.6f)BunkerVRDoorDropSecond("reach");
+                    else
+                    {
+                        // SOMA s26n.c h576ba_emit_authored_wheel (R37 2b, wheel2 r37e2b: with each hand servoing its
+                        // own rigid anchor, the anchors' relative offset at the join (the first hand's drive lead,
+                        // 0.065 rad) set the two hands against each other for good: -0.92 / +0.61 while both moved
+                        // exactly together). As SOMA, each hand contributes its own orbit STEP about the pin this
+                        // update (relative motion), merged as a magnitude-weighted mean; the wheel follows the
+                        // accumulated phase with a bounded lag correction (+-0.15 rad, 8/s).
+                        cVector3f axisW=joint.GetPinDir();axisW.Normalize();cVector3f pvW=joint.GetPivotPoint();
+                        // R88i: each hand's orbit RATE over the time since its previous measured sample (a
+                        // repeated sample keeps its last rate, at most 50 ms). With a fresh sample every update
+                        // (60 Hz) this is the previous step/dt rule exactly.
+                        float rate1=0.f,rate2=0.f;
+                        if(havePrev1){rate1=BunkerVRDoorOrbitStep(prevTarget1-pvW,target-pvW,axisW)/span1;mfBVRDoorRate1=rate1;}
+                        else if(!fresh1 && span1<=.05f)rate1=mfBVRDoorRate1;
+                        if(havePrev2){rate2=BunkerVRDoorOrbitStep(prevTarget2-pvW,target2-pvW,axisW)/span2;mfBVRDoorRate2=rate2;}
+                        else if(!fresh2 && span2<=.05f)rate2=mfBVRDoorRate2;
+                        float w1=cMath_Abs(rate1),w2=cMath_Abs(rate2),sum=w1+w2;
+                        float merged=sum>.000001f?(rate1*w1+rate2*w2)/sum:0.f;
+                        mfBVRDoorPhase+=(merged-cMath_Vector3Dot(body.GetAngularVelocity(),axisW))*dt;
+                        mfBVRDoorPhase=cMath_Clamp(mfBVRDoorPhase,-.15f,.15f);
+                        float limit2=cMath_Min(12.f,mfMoveMaxSpeed);
+                        speed=mfMoveMaxSpeed>0?cMath_Clamp(merged+8.f*mfBVRDoorPhase,-limit2,limit2):0.f;
+                        mfBVRDoorSpeed1=rate1;mfBVRDoorSpeed2=rate2;
+                        ++mlBVRDoorMerged;
+                    }
+                }
+            }
+        }
+        mfBVRDoorSpeed=speed;
+        mvLookInput=0;mvMoveInput=0;
+        return true;
+    }
+
+#endif
+
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool UseNewWay() { return false; }
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		iScrPlayerState_Interact::Init();
+		
+		mbUseNewWay = UseNewWay();
+		
+		if(mbUseNewWay)
+		{
+			mbUseNewWay = UseNewWay();
+			mfPosCorrectionCount = -1.f;
+			mvPosCorrectionStart = 0.f;
+			msStandTar = "";
+			m_idStandTarId = tID_Invalid;
+			
+			mbDefaultLookAt = true;
+			
+			mRotatePid.SetErrorNum(3);
+			mRotatePid.p = 15.0f;
+			mRotatePid.i = 0.0f;
+			mRotatePid.d = 0.3f;
+			
+			mbUseMoveInput = false;
+		}
+		else
+		{
+			mRotatePid.SetErrorNum(10);
+			mRotatePid.p = 10.0f;
+			mRotatePid.i = 0.0f;
+			mRotatePid.d = 1.0f;
+			
+			mfMoveToMouseAddFactor = 1;
+			mfMaxAngularImpulse = 1000;
+			mbResetSpeedWhenNoMouseMovement = true;
+			mfMovementToMoveAddFactor = 0;
+			
+			mfInteractCount = 0.f;
+			
+			mfPosCorrectionCount = -1.f;
+			mvPosCorrectionStart = 0.f;
+			msStandTar = "";
+			m_idStandTarId = tID_Invalid;
+			
+			msLookAtEntity = "";
+			m_idLookAtEntityId = tID_Invalid;
+			mbDefaultLookAt = true;
+		}
+		
+		InitRotateBase();
+	}
+
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// USER SETTINGS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void LoadUserConfig() override
+	{
+		iScrPlayerState_Interact::LoadUserConfig();
+	}
+	
+	void SaveUserConfig() override
+	{
+		iScrPlayerState_Interact::SaveUserConfig();
+	}	
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// TO BE IMPLEMENTED
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void InitRotateBase(){}
+	
+	void EnterRotateBase(int alPrevStateId){}
+	void LeaveRotateBase(int alNextStateId){}
+	
+	float GetSpeedAdd(cCamera @apCam){ return 0;}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnEnterState(int alPrevStateId)
+	{
+		if(mbUseNewWay)
+		{
+			//////////////////////////////
+			// Setup 
+			mvMoveInput = 0;
+			mvLookInput = 0;
+			mfRotSpeed = 0;
+			mRotatePid.Reset();
+			
+			mvSpeedAmounts.resize(0);
+			
+			EnterInteractState(alPrevStateId);
+		
+			////////////////////////////////
+			// Player setup
+			cScript_SetGlobalVarBool("Climb_Allowed", false);
+		
+			/////////////////////////////////
+			//Get the joint to use
+			iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+			iPhysicsJoint@ pJoint = pBody.GetJoint(0);
+			mJointID = pJoint.GetID();
+			
+			/////////////////////////////////
+			//Setup body
+			mbHasGravity = pBody.GetGravity();
+			pBody.SetGravity(false);
+			
+			/////////////////////////////////
+			//Get Max distance
+			iCharacterBody @pCharBody = cLux_GetPlayer().GetCharacterBody();
+			mfMaxDistance = cMath_Vector3Dist(pCharBody.GetFeetPosition(), pJoint.GetPivotPoint());
+			mfMaxDistance = mfMaxDistance * 1.2f + 0.5f;
+			
+			////////////////////////////
+			// Set up pos correction
+			m_idStandTarId = tID_Invalid;
+			mfPosCorrectionCount = -1.f;
+			
+			if (msStandTar != "")
+			{
+				iLuxEntity@ pStandTar = cLux_GetCurrentMap().GetEntityByName(msStandTar);
+				
+				cVector3f vPlayerPos = mBaseObj.mpPlayer.GetCharacterBody().GetFeetPosition();
+				float fDist = cMath_Vector2DistXZ(vPlayerPos, pStandTar.GetPosition());
+				if (fDist < 0.4f) return;
+				
+				mvPosCorrectionStart = vPlayerPos;
+				m_idStandTarId = pStandTar.GetID();
+			}
+			
+			/////////////////////////////////
+			//Callback
+			EnterRotateBase(alPrevStateId);
+		}
+		else
+		{
+			EnterInteractState(alPrevStateId);
+	
+			////////////////////////////////
+			// Player setup
+			cScript_SetGlobalVarBool("Climb_Allowed", false);
+		
+			/////////////////////////////////
+			//Get the joint to use
+			iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+			iPhysicsJoint@ pJoint = pBody.GetJoint(0);
+			mJointID = pJoint.GetID();
+			
+			/////////////////////////////////
+			//Reset data
+			mRotatePid.Reset();
+			mfRotSpeed =0;
+			mvMoveAdd = cVector2f(0);
+
+			mfInteractCount = 0.f;
+			mfInertiaFactor = 0.1f;
+
+			/////////////////////////////////
+			//Setup body
+			mbHasGravity = pBody.GetGravity();
+			pBody.SetGravity(false);
+			
+			/////////////////////////////////
+			//Get Max distance
+			iCharacterBody @pCharBody = cLux_GetPlayer().GetCharacterBody();
+			mfMaxDistance = cMath_Vector3Dist(pCharBody.GetFeetPosition(), pJoint.GetPivotPoint());
+			mfMaxDistance = mfMaxDistance * 1.2f + 0.5f;
+			
+			
+			/////////////////////////////////
+			//Callback
+			EnterRotateBase(alPrevStateId);
+			
+			////////////////////////////
+			// Set up look at
+			m_idLookAtEntityId = tID_Invalid;
+			
+			if (msLookAtEntity != "")
+			{
+				iLuxEntity@ pEntity = cLux_GetCurrentMap().GetEntityByName(msLookAtEntity);
+				m_idLookAtEntityId = pEntity.GetID();
+			}
+			
+			////////////////////////////
+			// Set up pos correction
+			m_idStandTarId = tID_Invalid;
+			mfPosCorrectionCount = -1.f;
+			
+			if (msStandTar != "")
+			{
+				iLuxEntity@ pStandTar = cLux_GetCurrentMap().GetEntityByName(msStandTar);
+				
+				cVector3f vPlayerPos = mBaseObj.mpPlayer.GetCharacterBody().GetFeetPosition();
+				float fDist = cMath_Vector2DistXZ(vPlayerPos, pStandTar.GetPosition());
+				if (fDist < 0.4f) return;
+				
+				mvPosCorrectionStart = vPlayerPos;
+				m_idStandTarId = pStandTar.GetID();
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnLeaveState(int alNextStateId)
+	{
+#if BUNKER_VR
+        BunkerVRDoorBraceEnd();BunkerVRDoorDropSecond("leave-state");cLux_VR_ClearDoorHand(mlBVRDoorEpoch,mlBVRDoorHand);mbBVRDoor=false;mlBVRDoorHand=2;mlBVRDoorEpoch=0;mlBVRMotorState=-1;mlBVRDoorTool=0;mbBVRDoorFrameOverlap=false;
+#endif
+		if(mbUseNewWay)
+		{
+			LeaveInteractState();
+		
+			cLux_GetPlayer().StopCameraRotate(mfLookAtDec);
+			mBaseObj.mpPlayer.GetCharacterBody().SetTestCollision(true);
+						
+			if(cLux_ID_Prop(mPropID) is null) return;
+		
+			cLux_ID_Body(mBodyID).SetGravity(mbHasGravity);
+
+			/////////////////////////////
+			//Resets some general stuff
+			ResetPropInteractVars();
+			
+			////////////////////////////////
+			// Player set back to normal
+			cScript_SetGlobalVarBool("Climb_Allowed", true);
+			cLuxProp@ pProp = cLux_ID_Prop(mPropID);
+			
+			/////////////////////////////////
+			//Callback
+			LeaveRotateBase(alNextStateId);
+		}
+		else
+		{
+			LeaveInteractState();
+			
+			cLux_GetPlayer().StopCameraRotate(mfLookAtDec);
+			mBaseObj.mpPlayer.GetCharacterBody().SetTestCollision(true);
+			
+			LeaveRotateBase(alNextStateId);
+						
+			if(cLux_ID_Prop(mPropID) is null) return;
+		
+			cLux_ID_Body(mBodyID).SetGravity(mbHasGravity);
+
+			/////////////////////////////
+			//Resets some general stuff
+			ResetPropInteractVars();
+			
+			mfInertiaFactor = 0.1f;
+			
+			////////////////////////////////
+			// Player set back to normal
+			cScript_SetGlobalVarBool("Climb_Allowed", true);
+			
+			cLuxProp@ pProp = cLux_ID_Prop(mPropID);
+		}
+	}
+	
+	//------------------------------------------------------------
+		
+	void Update(float afTimeStep)
+	{
+#if BUNKER_VR
+        if(!BunkerVRDoorPrepare(afTimeStep))return;
+#endif
+		if(mbUseNewWay)
+		{			
+			if(CheckShouldUpdate()==false) return;
+			
+			UpdateHints(afTimeStep);
+	
+			////////////////////////////
+			// Check so interact is still pressed.
+#if BUNKER_VR
+            bool bvrDoorInput=mbBVRDoor;
+#endif
+            bool bvrRequireDesktopInput=true;
+#if BUNKER_VR
+            bvrRequireDesktopInput=!bvrDoorInput;
+#endif
+			if (mbToggleModeActive == false && bvrRequireDesktopInput)
+			{
+				if(cInput_IsTriggered(eAction_Interact)==false)
+				{
+					//////////////////////
+					// Change state
+					cLux_GetPlayer().ChangeState(mlPreviousState);
+					return;
+				}
+			}
+		
+			UpdateTorque(afTimeStep);
+			CheckOutsideAtScreenEdgeAndMove(afTimeStep);
+			
+			mvLookInput = 0;
+			mvMoveInput = 0;
+		}
+		else
+		{			
+			if(CheckShouldUpdate()==false) return;
+			
+			UpdateHints(afTimeStep);
+			
+			////////////////////////////
+			// Check so interact is still pressed.
+#if BUNKER_VR
+            bool bvrDoorInput=mbBVRDoor;
+#endif
+            bool bvrRequireDesktopInput=true;
+#if BUNKER_VR
+            bvrRequireDesktopInput=!bvrDoorInput;
+#endif
+			if (mbToggleModeActive == false && bvrRequireDesktopInput)
+			{
+				if(cInput_IsTriggered(eAction_Interact)==false)
+				{
+					//////////////////////
+					// Change state
+					cLux_GetPlayer().ChangeState(mlPreviousState);
+					return;
+				}
+			}
+			
+			/////////////////////////////
+			// Show no crosshair!
+			Player_SetCrossHairState(eCrossHairState_None);
+		
+			//////////////////////////////
+			// Set up variables
+			iCharacterBody @pCharBody = cLux_GetPlayer().GetCharacterBody();
+			cCamera @pCam = cLux_GetPlayer().GetCamera();
+			iPhysicsJoint @pJoint = cLux_ID_Joint(mJointID);
+			iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+
+			//////////////////////////////
+			// Check if out of range
+			float fDistance = cMath_Vector3Dist(pCharBody.GetFeetPosition(), pJoint.GetPivotPoint());
+			if(fDistance > mfMaxDistance)
+			{
+				cLux_GetPlayer().ChangeState(mlPreviousState);
+				return;
+			}
+			
+			///////////////////////////////////
+			// Slow down the speed based on the current speed
+			float fSlowDownSpeed = cMath_Abs(mfRotSpeed) * mfMoveSlowDownFactor;
+			if(mfRotSpeed > 0) 
+			{
+				mfRotSpeed -= afTimeStep * fSlowDownSpeed;
+				if(mfRotSpeed < 0) mfRotSpeed = 0;
+			}
+			if(mfRotSpeed < 0) 
+			{
+				mfRotSpeed += afTimeStep * fSlowDownSpeed;
+				if(mfRotSpeed > 0) mfRotSpeed = 0;
+			}
+			
+			////////////////////////////////////
+			// If no mouse movement, reset the speed (if var is set)
+			if(mbResetSpeedWhenNoMouseMovement && mvMoveAdd == cVector2f(0))
+			{
+				mfRotSpeed = 0;
+			}
+					
+			///////////////////////////////////
+			// Get vectors and get move speed
+			float fSpeedAdd = GetSpeedAdd(pCam);
+			if(cEngine_GetUpdatesPerSec() > 60)
+				fSpeedAdd *= (float(cEngine_GetUpdatesPerSec()) / 60.f) + 1;
+
+			///////////////////////////////////
+			// Change the speed and cap it o max if needed
+			mfRotSpeed += fSpeedAdd * 3000.0f * mfMoveSpeedFactor * afTimeStep;	
+			mfRotSpeed *= mfInertiaFactor;
+			
+			if(mfRotSpeed > mfMoveMaxSpeed)		mfRotSpeed = mfMoveMaxSpeed;
+			if(mfRotSpeed < -mfMoveMaxSpeed)	mfRotSpeed = -mfMoveMaxSpeed;
+#if BUNKER_VR
+            if(mbBVRDoor)
+            {
+                // SOMA GP: direct hinge-space target, no camera projection
+                // or reconstruction through mouse acceleration/inertia.
+                cLuxProp@ door=cLux_ID_Prop(mPropID);
+                // X93 effect forwarding exists only on Prop_SwingDoor.
+                if(door !is null && afTimeStep>0 && mlBVRMotorState==ePlayerState_SwingDoor)
+                {
+                    cScript_SetGlobalArgFloat(0,(mfBVRDoorSpeed-mfRotSpeed)/(3000.f*afTimeStep));
+                    cScript_RunGlobalFunc(door.GetName(),"cScrPropSwingDoor","_Global_OnAddSpeed");
+                }
+                mfRotSpeed=mfBVRDoorSpeed;
+            }
+#endif
+
+			///////////////////////////////////
+			// Calculate torque
+			cVector3f vRotateDir = pJoint.GetPinDir();
+			cVector3f vBodyVel = pBody.GetAngularVelocity();
+			cVector3f vHingeVel = vRotateDir * cMath_Vector3Dot(vRotateDir, vBodyVel);
+			cVector3f vWantedVel = vRotateDir * mfRotSpeed;
+			
+			//cLux_AddDebugMessage("Wanted: "+vWantedVel+ " Hinge: "+vHingeVel, true);
+			
+#if BUNKER_VR
+            float bvrSavedP=mRotatePid.p,bvrSavedD=mRotatePid.d;
+            if(mbBVRDoor)
+            {
+                // SOMA GA/FN: preserve light leaves, strengthen heavy doors.
+                float mass=pBody.GetMass();
+                if(mass>=8.f)mRotatePid.p=20.f;
+                else if(mass>4.f)mRotatePid.p=bvrSavedP+(mass-4.f)*.25f*(20.f-bvrSavedP);
+                // SOMA X113 z=4: valves need p=15; the authored wheel p=5
+                // lags a direct hand target by ~0.2 s.
+                if(mlBVRMotorState==ePlayerState_Wheel)mRotatePid.p=cMath_Max(mRotatePid.p,15.f);
+                // SOMA GK: avoid differentiating the already sampled target
+                // velocity; restore authored coefficients after this output.
+                mRotatePid.p=mRotatePid.p/(1.f+mRotatePid.p*afTimeStep);
+                mRotatePid.d=0;
+            }
+#endif
+			cVector3f vTorque = mRotatePid.Output(vWantedVel - vHingeVel, afTimeStep);
+#if BUNKER_VR
+            mRotatePid.p=bvrSavedP;mRotatePid.d=bvrSavedD;
+#endif
+			vTorque = cMath_MatrixMul(pBody.GetInertiaMatrix(), vTorque);
+#if BUNKER_VR
+            float bvrSavedTorqueBudget=mfMaxAngularImpulse;
+            if(mbBVRDoor)mfMaxAngularImpulse*=1.f+2.f*cMath_Clamp((pBody.GetMass()-4.f)*.25f,0.f,1.f);
+
+#endif
+			vTorque = cMath_Vector3MaxLength(vTorque, mfMaxAngularImpulse*pBody.GetMass());
+#if BUNKER_VR
+            mfMaxAngularImpulse=bvrSavedTorqueBudget;
+#endif
+			pBody.AddTorque(vTorque);
+			
+			if (mfRotSpeed != 0)
+				mfInertiaFactor += (1 - mfAdditionalInertia) * afTimeStep;
+			if (mfInertiaFactor >= 1) mfInertiaFactor = 1;
+			
+			if (mvMoveAdd == cVector2f(0) && mfInertiaFactor > 0.1f)
+			{
+				mfResetInertiaCounter -= afTimeStep;
+				if(mfResetInertiaCounter <= 0)
+					mfInertiaFactor = 0.1f;
+			}
+			else
+			{
+				mfResetInertiaCounter = 0.1f;
+			}
+
+			mvLastMouseAdd = mvMoveAdd;
+			mvMoveAdd = cVector2f(0);		
+				
+			//////////////////////////////
+			// Interact count!
+			float fAbsSpeed = cMath_Abs(mfRotSpeed);
+			if (fAbsSpeed > (mfMoveMaxSpeed * 0.1f))
+				mfInteractCount += afTimeStep;
+			
+			//////////////////////////////
+			// Look at
+			bool bvrNativeLookAt=true;
+#if BUNKER_VR
+            bvrNativeLookAt=!mbBVRDoor;
+#endif
+			if (m_idLookAtEntityId != tID_Invalid && bvrNativeLookAt)
+			{
+				if (mfInteractCount >= 0.25f || fAbsSpeed > mfMoveMaxSpeed)
+				{
+					iLuxEntity@ pEnt = cLux_ID_Entity(m_idLookAtEntityId);
+					mBaseObj.mpPlayer.RotateCameraTowards(mfLookAtAcc, mfLookAtSpeedMul, mfLookAtMaxSpeed, m_idLookAtEntityId, false);
+				}
+			}
+			else if (mbDefaultLookAt)
+			{
+				/////////////////////////////
+				// Check if focus position is outside of screen.
+				CheckOutsideAtScreenEdgeAndMove(afTimeStep);
+			}
+			
+			//////////////////////////////
+			// Position correction
+			bool bvrNativeStandTar=true;
+#if BUNKER_VR
+            bvrNativeStandTar=!mbBVRDoor;
+#endif
+			if (m_idStandTarId != tID_Invalid && bvrNativeStandTar)
+			{
+				iLuxEntity@ pEnt = cLux_ID_Entity(m_idStandTarId);
+				iCharacterBody@ pBody = mBaseObj.mpPlayer.GetCharacterBody();
+				
+				if (mfInteractCount >= 0.25f && mfPosCorrectionCount == -1.f)
+				{
+					mfPosCorrectionCount = gfPosCorrectionTime;
+					pBody.SetTestCollision(false);
+				}
+					
+				if (mfPosCorrectionCount > 0.f)
+				{
+					mfPosCorrectionCount -= afTimeStep;
+					if (mfPosCorrectionCount <= 0.f)
+					{
+						mfPosCorrectionCount = 0.f;
+						pBody.SetTestCollision(true);	
+					}
+
+					pBody.StopMovement();
+					
+					float fT = cMath_Easing(eEasing_SineInOut, (gfPosCorrectionTime - mfPosCorrectionCount) / gfPosCorrectionTime);		
+					pBody.SetFeetPosition(mvPosCorrectionStart * (1.f - fT) + pEnt.GetPosition() * fT, true);
+				}
+			}
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void Reset()
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool OnAction(int alAction, bool abPressed)
+	{
+		//////////////////////
+		// Accessibility mode
+		if (mbToggleModeActive)
+		{
+			if (abPressed == true &&
+				(alAction == eAction_Interact || alAction == eAction_Throw))
+			{
+				cScript_SetGlobalVarBool("DisableUseItemAction", true);
+				cLux_GetPlayer().ChangeState(mlPreviousState);
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	bool OnAnalogInput(int alAnalogId, const cVector3f &in avAmount)
+	{
+		if(mbUseNewWay)
+		{
+			///////////////////////////////////
+			// Looking
+			if(alAnalogId == eAnalogType_Look)
+			{
+				cVector2f vAmount(avAmount.x, avAmount.y);
+				if(cLux_GetInputHandler().IsYAxisInverted()) vAmount.y = -vAmount.y;
+				mvLookInput += vAmount;
+				return false;
+			}
+			///////////////////////////////////
+			// Moving
+			else if(alAnalogId == eAnalogType_Move || alAnalogId == eAnalogType_GamepadMove)
+			{
+				if (avAmount.SqrLength() < 0.01) return true;
+				
+				cVector2f vAmount(avAmount.x, -avAmount.y);
+				mvMoveInput += vAmount;
+				return true;
+			}
+		}
+		else
+		{
+			///////////////////////////////////
+			// Looking
+			if(alAnalogId == eAnalogType_Look)
+			{
+				cVector2f vAmount(avAmount.x, avAmount.y);
+				if(cLux_GetInputHandler().IsYAxisInverted()) vAmount.y = -vAmount.y;
+				mvMoveAdd += vAmount * mfMoveToMouseAddFactor;
+				
+				return false;
+			}
+			///////////////////////////////////
+			// Moving
+			else if(alAnalogId == eAnalogType_Move || alAnalogId == eAnalogType_GamepadMove)
+			{
+				if (avAmount.SqrLength() < 0.01) return true;
+				
+				cVector2f vAmount(avAmount.x, -avAmount.y);
+				mvMoveAdd += vAmount * mfMovementToMoveAddFactor;
+				
+				return true;
+			}
+		}
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// BODY CALLBACKS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool AllowBuoyancy(iPhysicsBody @apBody)
+	{
+		if(apBody is cLux_ID_Body(mBodyID)) return false;
+		return true;
+	}
+
+	//------------------------------------------------------------
+	
+	
+	/////////////////////////////////////////
+	// HELPERS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Setup_Base_Rotate()
+	{
+		/////////////////////////////////////////
+		// Make interaction position object space 
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		cMatrixf mtxBodySpace = pBody.GetWorldMatrix();
+		mtxBodySpace = cMath_MatrixInverse(mtxBodySpace);
+		mvRelativeInteractPosition = cMath_MatrixMul(mtxBodySpace, mvFocusPos);
+	}
+	
+	//------------------------------------------------------------
+	
+	cVector3f QuaternionRotate(const cQuaternion&in aqRot, const cVector3f&in avVec)
+	{
+		cQuaternion qA = cQuaternion(0, avVec.x, avVec.y, avVec.z);
+
+		cQuaternion qInv = cMath_QuaternionConjugate(aqRot);
+		cQuaternion qResult = cMath_QuaternionMul(qA, qInv);
+		qResult = cMath_QuaternionMul(aqRot, qResult);
+
+		return cVector3f(qResult.x, qResult.y, qResult.z);
+	}
+	
+	//------------------------------------------------------------
+
+	float GetDirection(float afValue, float afMinValue)
+	{
+		if(cMath_Abs(afValue) > afMinValue)
+			return afValue > 0 ? 1 : -1;
+		else
+			return 0;
+	}
+	
+	//------------------------------------------------------------
+	
+	void UpdateTorque(float afTimeStep)
+	{
+		iPhysicsJoint @pJoint = cLux_ID_Joint(mJointID);
+		iPhysicsJointHinge@ pHinge = cPhysics_ToJointHinge(pJoint);
+		cCamera @pCam = cLux_GetPlayer().GetCamera();
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		
+		////////////////////////////////////
+		// Check if we should leave state
+		bool bLeaveState = false;
+		if(	mbUseMoveInput && mvMoveInput.Length() > 0.01f)
+		{
+			/////////////////////////////////////////
+			// Get angle properties
+			float fAngle = pHinge.GetAngle();
+			float fMinAngle = pHinge.GetMinAngle();
+			float fMaxAngle = pHinge.GetMaxAngle();
+			/////////////////////////////////////////
+			// Calculate angle direction
+			const int lMaxJointAngles=5;
+			mvJointAngles.push_back(fAngle);
+			while(mvJointAngles.size() > lMaxJointAngles) mvJointAngles.pop_front();
+			
+			float fJointDir=0;
+			if(mvJointAngles.size() == lMaxJointAngles)
+			{
+				for(int i=1; i<mvJointAngles.size(); ++i)
+				{
+					fJointDir += mvJointAngles[i]-mvJointAngles[i-1];
+				}
+			}
+						
+			/////////////////////////////////////////
+			// Check if moving towards and near a limit
+			if( (fJointDir<0 && cMath_Abs(fAngle - fMinAngle)<0.01f) || 
+				(fJointDir>0 && cMath_Abs(fAngle - fMaxAngle)<0.01f))
+			{
+				bLeaveState = true;
+			}
+			
+			/////////////////////////////////////////
+			// Check if interaction is too far away
+			if(bLeaveState==false)
+			{
+				cVector3f vInteractPos = cMath_MatrixMul(pBody.GetWorldMatrix(), mvRelativeInteractPosition);
+				float fInteractDistance = cMath_Vector3Dist(vInteractPos, pCam.GetPosition());
+				
+				if(fInteractDistance > mfMaxDistance + 0.25f)
+					bLeaveState = true;
+			}
+		}
+		else
+		{
+			mvJointAngles.resize(0);
+		}
+			
+		if(bLeaveState)
+		{
+			cLux_GetPlayer().ChangeState(mlPreviousState);
+			return;
+		}
+		
+		/////////////////////////////////
+		// Get Speed add
+		float fSpeedAmount = GetSpeedAmount(afTimeStep);
+		if(mlMoveDirection ==1 && fSpeedAmount<0) fSpeedAmount=0;
+		if(mlMoveDirection ==-1 && fSpeedAmount>0) fSpeedAmount=0;
+
+		///////////////////////////////////
+		//If no speed is applied, slow down the speed based on the current speed
+		if(cMath_Abs(fSpeedAmount) < 0.001f)
+		{
+			float fSlowDownSpeed = cMath_Abs(mfRotSpeed) * mfMoveSlowDownFactor *mfMoveMaxSpeed;
+			if(mfRotSpeed > 0) 
+			{
+				mfRotSpeed -= afTimeStep * fSlowDownSpeed;
+				if(mfRotSpeed < 0) mfRotSpeed = 0;
+			}
+			if(mfRotSpeed < 0) 
+			{
+				mfRotSpeed += afTimeStep * fSlowDownSpeed;
+				if(mfRotSpeed > 0) mfRotSpeed = 0;
+			}
+		}
+		
+		///////////////////////////////////
+		//Change the rot speed and cap it o max if needed
+		mfRotSpeed = cMath_IncreaseTo(mfRotSpeed, mfMoveSpeedFactor *mfMoveMaxSpeed * 4 * afTimeStep, fSpeedAmount*mfMoveMaxSpeed);
+
+		///////////////////////////////////
+		// Get PinDir and get it to world space
+		cVector3f vPinDir = pJoint.GetPinDir();
+		
+		//////////////////////////////////
+		// Calculate velocities
+		cVector3f vBodyVel = pBody.GetAngularVelocity();
+		cVector3f vHingeVel = vPinDir * cMath_Vector3Dot(vPinDir, vBodyVel);
+		cVector3f vWantedVel = vPinDir * mfRotSpeed;
+		
+		///////////////////////////
+		// Calculate and add torque
+		cVector3f vTorque = mRotatePid.Output(vWantedVel - vHingeVel, afTimeStep);
+		vTorque = cMath_MatrixMul(pBody.GetInertiaMatrix(), vTorque);
+		pBody.AddTorque(vTorque);
+	}
+	
+	//------------------------------------------------------------
+	
+	float GetSpeedAmount(float afTimeStep)
+	{
+		float fSpeedAmount = 0;
+		float fMoveDir = 0;
+		
+		///////////////////////////////////
+		// Get PinDir 
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		iPhysicsJoint @pJoint = cLux_ID_Joint(mJointID);
+		cVector3f vPinDir = pJoint.GetPinDir();
+		
+		//////////////////////////////
+		// Get the 2D move dir (in world space) and amount (normalized speed)
+		cVector2f vInput = mvMoveInput*0.6f + mvLookInput*33.3f;
+
+		float fMoveX = cMath_Easing(eEasing_QuadInOut,  cMath_Clamp(vInput.x, -1.0f, 1.0f)*0.5f + 0.5f,-1.0f, 1.0f);
+		float fMoveY = cMath_Easing(eEasing_QuadInOut, cMath_Clamp(vInput.y, -1.0f, 1.0f)*0.5f + 0.5f,-1.0f, 1.0f);
+
+		cVector3f v2DMoveDir = cVector3f(fMoveX, fMoveY*-1, 0);
+		
+		float f2DMoveAmount = cMath_Min(v2DMoveDir.Length(), 1.0f);
+		
+		cCamera @pCam = cLux_GetPlayer().GetCamera();
+		cQuaternion qCameraWorldRot = cMath_QuaternionMatrix(pCam.GetRotationMatrix());
+		
+		v2DMoveDir = cMath_MatrixMul3x3(pCam.GetMatrix(), v2DMoveDir);
+		v2DMoveDir.Normalize();
+		
+		cVector3f v2DMoveDirX = QuaternionRotate(qCameraWorldRot, cVector3f(fMoveX, 0,0) );
+		v2DMoveDirX.Normalize();
+		
+		cVector3f v2DMoveDirY = QuaternionRotate(qCameraWorldRot, cVector3f(0, fMoveY*-1,0) );
+		v2DMoveDirY.Normalize();
+				
+		//////////////////////////////
+		// Get the (esstimated) stick direction
+		cVector3f vPivotPoint = pJoint.GetPivotPoint();
+		
+		cBoundingVolume bv = pBody.GetBoundingVolume();
+		cVector3f vStickDir = cMath_Vector3Normalize(bv.GetWorldCenter() - vPivotPoint);
+		
+		//////////////////////////////
+		// Add inward / outward along screen z axis.
+		if(mbUseExtraForwardMotion)
+		{
+			cVector3f vCameraFwd = pCam.GetForward();
+			
+			//Closer stickdir is to the move dir, more forward amount we want.
+			float fFowardAmount = cMath_Max(cMath_Vector3Dot(vCameraFwd, vStickDir),0.0f)*-1; 
+			
+			if( cMath_Abs(fMoveX) > cMath_Abs(fMoveY))
+				v2DMoveDir += vCameraFwd * GetDirection(cMath_Vector3Dot(v2DMoveDirX, vStickDir), 0.5f)*fFowardAmount;
+			else
+				v2DMoveDir += vCameraFwd * GetDirection(cMath_Vector3Dot(v2DMoveDirY, vStickDir), 0.5f)*fFowardAmount;
+		}
+		
+		/////////////////////////////////
+		// Finalize 2DMoveDir
+		v2DMoveDir.Normalize();
+		
+		//if(v2DMoveDir.Length()>0.1f)
+		//	mvDebugMoveDir = v2DMoveDir;
+		
+		//////////////////////////////
+		// Speed Add: Pull at end of stick (apply moveAdd as force at end of stick position)
+		fMoveDir = cMath_Vector3Dot(vPinDir, cMath_Vector3Cross(vStickDir, v2DMoveDir));
+		fMoveDir = GetDirection(fMoveDir, 0.001f);
+			
+		fSpeedAmount = f2DMoveAmount * fMoveDir;
+		
+		///////////////////////////////////
+		// Debug rendering
+		if(gbDebugDraw)
+		{
+			cVector3f vMassCenter = cMath_MatrixMul(pBody.GetWorldMatrix(), pBody.GetMassCenter());
+
+			DebugDraw_PushDepthTest(false);
+			Debug_DrawSphere(vMassCenter, 0.06f, cColor_Blue * 3);
+			Debug_DrawSphere(vPivotPoint, 0.06f, cColor_White * 5);
+			cVector3f v2D_X = cLux_GetPlayer().GetCamera().GetRight();
+			cVector3f v2D_Y = cLux_GetPlayer().GetCamera().GetUp();
+			
+			
+			Debug_DrawLine(vMassCenter, vMassCenter+v2D_X*0.2f, cColor(0.5f,0,0) * 5);
+			Debug_DrawLine(vMassCenter, vMassCenter+v2D_Y*0.2f, cColor(0,0.5f,0) * 5);
+			
+			Debug_DrawLine(vMassCenter, vMassCenter+ vPinDir, cColor(0,0.5f,0) * 5);
+			
+			Debug_DrawLine(vMassCenter, vMassCenter+v2DMoveDir*0.2f, cColor(0,0,5));
+			
+			Debug_DrawLine(vMassCenter, vMassCenter+vStickDir*0.2f, cColor(3,0,0));
+			DebugDraw_PopDepthTest();
+		}
+		
+		///////////////////////////////////
+		// Smooth Speed Amount
+		mvSpeedAmounts.push_back(fSpeedAmount);
+		mvSpeedAmountsTimeStep.push_back(afTimeStep);
+		
+		if(mvSpeedAmounts.size() > 10)
+		{
+			mvSpeedAmounts.pop_front();
+			mvSpeedAmountsTimeStep.pop_front();
+		}
+		
+		fSpeedAmount =0;
+		float fTotalSpeedAmountMul =0;
+		for(int i=0; i<mvSpeedAmounts.size(); ++i)
+		{
+			float fMul = mvSpeedAmountsTimeStep[i] * (0.5 + (float(i+1)/ float(mvSpeedAmounts.size()))*0.5f);
+			fSpeedAmount += mvSpeedAmounts[i] * fMul;
+			fTotalSpeedAmountMul += fMul;
+		}
+		
+		fSpeedAmount /= fTotalSpeedAmountMul;
+		///////////////////////////////////
+		// Return speed to add.
+		return fSpeedAmount;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	// OLD WAY STUFF
+	//------------------------------------------------------------
+
+	//The follow are set at Class Init!
+	
+	float mfMoveToMouseAddFactor;
+	float mfMaxAngularImpulse;
+	bool mbResetSpeedWhenNoMouseMovement;
+	float mfMovementToMoveAddFactor;
+		
+	//------------------------------------------------------------
+	
+	float mfInertiaFactor;
+	float mfAdditionalInertia;
+	float mfResetInertiaCounter;
+	
+	//------------------------------------------------------------
+	// SHARED STUFF
+	//------------------------------------------------------------
+	
+	float mfMoveSpeedFactor;
+	float mfMoveMaxSpeed;
+	float mfMoveSlowDownFactor;
+	
+	//------------------------------------------------------------
+	
+	float mfLookAtAcc;
+	float mfLookAtSpeedMul;
+	float mfLookAtMaxSpeed;
+	float mfLookAtDec;
+	float mfInteractCount;
+	tString msLookAtEntity;
+	tID m_idLookAtEntityId;
+	
+	float mfPosCorrectionCount;
+	tString msStandTar;
+	cVector3f mvPosCorrectionStart;
+	tID m_idStandTarId;
+	bool mbDefaultLookAt;
+			
+	//------------------------------------------------------------
+	
+	tID mJointID;
+
+	bool mbHasGravity;
+	bool mbHasLookAtEntity;
+
+	float mfMaxDistance;
+
+	cVector3f mvJointRight;
+	cVector3f mvJointForward;
+	
+	cVector2f mvMoveAdd;
+	cVector2f mvLastMouseAdd;
+	
+	float mfRotSpeed;
+	
+	cPidControllerVec3 mRotatePid;
+
+	//------------------------------------------------------------
+	// NEW WAY STUFF
+	//------------------------------------------------------------
+	
+	bool mbUseNewWay = true;
+	cVector3f mvRelativeInteractPosition;
+
+	//------------------------------------------------------------
+
+	bool mbUseMoveInput = false;
+	bool mbUseExtraForwardMotion = false;
+
+	int mlMoveDirection = 0;
+	
+	array<float> mvJointAngles;
+	
+	array<float> mvSpeedAmounts;
+	array<float> mvSpeedAmountsTimeStep;
+	
+	//------------------------------------------------------------
+	
+	cVector2f mvLookInput;
+	cVector2f mvMoveInput;
+	
+	//------------------------------------------------------------
+}

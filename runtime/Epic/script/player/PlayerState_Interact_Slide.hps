@@ -1,0 +1,746 @@
+#include "player/PlayerState_Interact.hps"
+#include "helpers/helper_player.hps"
+
+/////////////////////////////////////////
+// SETTINGS
+/////////////////////////////////////////
+
+//------------------------------------------------------------
+
+//------------------------------------------------------------
+
+class cScrPlayerState_Interact_Slide : iScrPlayerState_Interact, iScrPlayerState_Interface
+{
+#if BUNKER_VR
+    // Native Slide owns the body, slider joint, PID force, force cap, locked
+    // and jammed sounds, grab sounds and range exits. VR replaces only the
+    // mouse-derived rail speed with the initiating hand's rail error (SOMA X114).
+    [nosave] bool mbBVRSlide=false;
+    [nosave] uint mlBVRSlideHand=2;
+    [nosave] uint64 mlBVRSlideEpoch=0;
+    [nosave] cVector3f mvBVRSlideOffset;
+    [nosave] cVector3f mvBVRSlideLocal;
+    [nosave] float mfBVRSlideSpeed=0;
+    [nosave] cVector3f mvBVRSlidePreviousTarget;
+    // Batch H1: authored bar grip only for a drawer/gate handle contact.
+    [nosave] int mlBVRSlideTool=0;
+    // 2026-11-13 authored grips: the drawer/gate handle part's custom pose and
+    // frame (gripped body space), republished in world space each update.
+    [nosave] int mlBVRSlideGripPose=-1,mlBVRSlideGripMode=0;
+    [nosave] cVector3f mvBVRSlideGripC,mvBVRSlideGripA,mvBVRSlideGripO,mvBVRSlideGripSpan;
+    [nosave] tID mBVRSlideRailJoint=tID_Invalid,mBVRSlideRailParent=tID_Invalid;
+    [nosave] cMatrixf mBVRSlideRailStart;
+    [nosave] cVector3f mvBVRSlideRailAxis;
+    [nosave] uint mlBVRSlideRailReports=0;
+    // R88j (user decision 2026-11-28 "Freeze holds", mechanism grips; hold_freeze.h): held through a headset
+    // input loss (VR_MechanismFrozen) and not yet re-based on the returned controller.
+    [nosave] bool mbBVRSlideFrozen=false;
+    bool BunkerVRSlideRailIntact(iPhysicsBody@ body,iPhysicsJoint@ joint)
+    {
+        if(mCurrentJointID!=mBVRSlideRailJoint || joint.GetChildBody() !is body)return false;
+        iPhysicsBody@ parent=joint.GetParentBody();
+        if((parent is null?tID_Invalid:parent.GetID())!=mBVRSlideRailParent)return false;
+        cMatrixf current=body.GetWorldMatrix();
+        if(parent !is null)current=cMath_MatrixMul(cMath_MatrixInverse(parent.GetWorldMatrix()),current);
+        cVector3f displacement=current.GetTranslation()-mBVRSlideRailStart.GetTranslation();
+        cVector3f axis=mvBVRSlideRailAxis;
+        cVector3f lateral=displacement-axis*cMath_Vector3Dot(displacement,axis);
+        float trace=cMath_Vector3Dot(current.GetRight(),mBVRSlideRailStart.GetRight())+
+            cMath_Vector3Dot(current.GetUp(),mBVRSlideRailStart.GetUp())+
+            cMath_Vector3Dot(current.GetForward(),mBVRSlideRailStart.GetForward());
+        // S26JL rail guard. Relative coordinates let a carried or moved
+        // frame take its intact rail with it. Only VR drive is cancelled.
+        if(lateral.SqrLength()<=.025f*.025f && trace>=2.977542f)return true; // 1 + 2*cos(.15 rad)
+        if(mlBVRSlideRailReports<24)
+        {
+            ++mlBVRSlideRailReports;
+            LogNewLine("BunkerVR slide rail departure: lateral="+lateral.Length()+" rotation="+
+                cMath_ACos(cMath_Clamp((trace-1.f)*.5f,-1.f,1.f)));
+        }
+        return false;
+    }
+    // Player-capsule verdict for the gripped slide body. User decision
+    // 2026-11-26 (Alyx behaviour): slide doors are never excluded from Henri's
+    // body. 2 = operable open physics slide door (unlocked, not closed, open more
+    // than 5 cm along its rail): solid, its shallow contact (<= 2 cm) does not
+    // push Henri, so it stops at him. 1 = animated slide door, locked, closed or
+    // unknown: fully native. A drawer keeps the exclusion (3: its cabinet stays
+    // solid).
+    uint BunkerVRSlideCapsuleVerdict()
+    {
+        cLuxProp@ prop=cLux_ID_Prop(mPropID);
+        if(prop is null)return 1;
+        tString cls=prop.GetClassName();
+        if(cls=="cScrPropSlideDoor")return 1;
+        if(cls!="cScrPropPhysicsSlideDoor")return 3;
+        bool previous=cScript_GetGlobalReturnBool();
+        cScript_SetGlobalReturnBool(true);
+        cScript_RunGlobalFunc(prop.GetName(),"cScrPropPhysicsSlideDoor","_Global_GetLocked");
+        bool locked=cScript_GetGlobalReturnBool();
+        cScript_SetGlobalReturnBool(true);
+        cScript_RunGlobalFunc(prop.GetName(),"cScrPropPhysicsSlideDoor","_Global_GetClosed");
+        bool closed=cScript_GetGlobalReturnBool();
+        cScript_SetGlobalReturnBool(previous);
+        cScript_SetGlobalReturnFloat(0.f);
+        cScript_RunGlobalFunc(prop.GetName(),"cScrPropPhysicsSlideDoor","_Global_GetSlideAmount");
+        float amount=cScript_GetGlobalReturnFloat();
+        iPhysicsJoint@ joint=cLux_ID_Joint(mCurrentJointID);
+        iPhysicsJointSlider@ slider=joint is null?null:cPhysics_ToJointSlider(joint);
+        if(locked || closed || slider is null)return 1;
+        float range=cMath_Abs(slider.GetMaxDistance()-slider.GetMinDistance());
+        return cMath_Abs(amount)*range>.05f?2:1;
+    }
+    void BunkerVRSlideClear()
+    {
+        if(mlBVRSlideGripPose>=0 && mlBVRSlideHand<2)
+            cLux_VR_MechGrip(mlBVRSlideEpoch,mlBVRSlideHand,-1,cVector3f(0),cVector3f(1,0,0),cVector3f(0,1,0),cVector3f(0),0);
+        mlBVRSlideGripPose=-1;
+        cLux_VR_ClearDoorHand(mlBVRSlideEpoch,mlBVRSlideHand);
+        mbBVRSlide=false;mlBVRSlideHand=2;mlBVRSlideEpoch=0;mfBVRSlideSpeed=0;mlBVRSlideTool=0;
+        mBVRSlideRailJoint=tID_Invalid;mBVRSlideRailParent=tID_Invalid;
+    }
+    void _Global_BunkerVRSlideStart()
+    {
+        cScript_SetGlobalReturnBool(false);
+        uint side=uint(cScript_GetGlobalArgInt(0));
+        if(side>1 || cLux_GetPlayer().GetCurrentStateId()!=ePlayerState_Slide ||
+           mPropID!=cScript_GetGlobalArgID(1))return;
+        cMatrixf grip;float trigger=0,squeeze=0;
+        uint64 epoch=cLux_VR_GetEpoch();
+        // R88l: the grab edge (>.55) already proved the grip and native OnInteract ran; the R29 door
+        // rule (.28, the hold bar) replaces the second .72 bar that refused partial squeezes.
+        if(cLux_VR_ControllerFrame(epoch,side,grip,trigger,squeeze)==0 || squeeze<.28f)return;
+        iPhysicsBody@ body=cLux_ID_Body(mBodyID);
+        iPhysicsJoint@ joint=cLux_ID_Joint(mCurrentJointID);
+        if(body is null || joint is null || cPhysics_ToJointSlider(joint) is null || joint.GetChildBody() !is body)return;
+        if(!cLux_VR_DoorHand(epoch,side,mBodyID,body.GetWorldMatrix(),true))return;
+        iPhysicsBody@ parent=joint.GetParentBody();
+        cMatrixf worldToParent=parent is null?cMatrixf_Identity:cMath_MatrixInverse(parent.GetWorldMatrix());
+        mBVRSlideRailJoint=mCurrentJointID;
+        mBVRSlideRailParent=parent is null?tID_Invalid:parent.GetID();
+        mBVRSlideRailStart=cMath_MatrixMul(worldToParent,body.GetWorldMatrix());
+        mvBVRSlideRailAxis=cMath_MatrixMul3x3(worldToParent,joint.GetPinDir());
+        mvBVRSlideRailAxis.Normalize();
+        cVector3f point=cScript_GetGlobalArgVector3f(2);
+        // Decision A-4 (SOMA jointed grip): the hand snaps at most 3.5 cm onto the
+        // contact, shortened so it never pushes into other geometry. The snap's
+        // clearance query excludes the gripped body, published first.
+        cLux_VR_DoorHandBody(epoch,side,body);cLux_VR_DoorHandCapsule(epoch,side,BunkerVRSlideCapsuleVerdict());
+        cLux_VR_DoorHandSnap(epoch,side,point);
+        // R16 user decision (2026-11-11): drawers and slides use SOMA's dynamic
+        // finger articulation, not the authored bar grip.
+        mlBVRSlideTool=0;
+        // 2026-11-13: the touched handle part's authored grip (user request;
+        // supersedes the free-hand part of R16; the live curl still closes the
+        // fingers toward it).
+        mlBVRSlideGripPose=-1;
+        int bvrGrip=cScript_GetGlobalArgInt(4);
+        if(bvrGrip>=0)
+        {
+            cMatrixf bvrInv=cMath_MatrixInverse(body.GetWorldMatrix());
+            mvBVRSlideGripC=cMath_MatrixMul(bvrInv,cScript_GetGlobalArgVector3f(5));
+            mvBVRSlideGripA=cMath_MatrixMul3x3(bvrInv,cScript_GetGlobalArgVector3f(6));
+            mvBVRSlideGripO=cMath_MatrixMul3x3(bvrInv,cScript_GetGlobalArgVector3f(7));
+            mvBVRSlideGripSpan=cScript_GetGlobalArgVector3f(8);
+            mlBVRSlideGripPose=bvrGrip&255;mlBVRSlideGripMode=bvrGrip>>8;
+        }
+        mvBVRSlideLocal=cMath_MatrixMul(cMath_MatrixInverse(body.GetWorldMatrix()),point);
+        mvBVRSlideOffset=cMath_MatrixMul(cMath_MatrixInverse(grip),point);
+        mlBVRSlideEpoch=epoch;mlBVRSlideHand=side;mbBVRSlide=true;mfBVRSlideSpeed=0;mbBVRSlideFrozen=false;
+        mvBVRSlidePreviousTarget=point;
+        cLux_VR_WeaponFeedback(epoch,side,2);
+        cScript_SetGlobalReturnBool(true);
+    }
+    bool BunkerVRSlidePrepare(float dt)
+    {
+        if(!mbBVRSlide)return true;
+        // R88j: during a headset input loss the hand stays on the drawer/slide: no rail speed (the native PID
+        // stops it), no release, no ChangeState. The gripped body's hand-collision exclusion is kept.
+        if(mlBVRSlideEpoch==cLux_VR_GetEpoch() && cLux_VR_MechanismFrozen(mlBVRSlideEpoch,mlBVRSlideHand))
+        {
+            iPhysicsBody@ frozenBody=cLux_ID_Body(mBodyID);
+            if(frozenBody !is null)cLux_VR_DoorHandBody(mlBVRSlideEpoch,mlBVRSlideHand,frozenBody);
+            mbBVRSlideFrozen=true;mfBVRSlideSpeed=0;mvMoveAdd=0;
+            return true;
+        }
+        cMatrixf grip;float trigger=0,squeeze=0;
+        bool valid=mlBVRSlideEpoch==cLux_VR_GetEpoch() && cLux_VR_InteractionEnabled() &&
+            cLux_VR_ControllerFrame(mlBVRSlideEpoch,mlBVRSlideHand,grip,trigger,squeeze)!=0 && squeeze>=.28f;
+        iPhysicsBody@ body=valid?cLux_ID_Body(mBodyID):null;
+        iPhysicsJoint@ joint=valid?cLux_ID_Joint(mCurrentJointID):null;
+        bool sameEpoch=mlBVRSlideEpoch==cLux_VR_GetEpoch();
+        if(body is null || joint is null || cLux_ID_Prop(mPropID) is null || !BunkerVRSlideRailIntact(body,joint) ||
+           !cLux_VR_DoorHand(mlBVRSlideEpoch,mlBVRSlideHand,mBodyID,body.GetWorldMatrix(),false))
+        {
+            // Release keeps the native drawer momentum (SOMA X114); the
+            // native OnLeaveState restores gravity and plays the end sound.
+            BunkerVRSlideClear();
+            if(sameEpoch)cLux_GetPlayer().ChangeState(mlPreviousState);
+            return false;
+        }
+        // H1: Henri's bar grip only when the contact was on the handle.
+        if(mlBVRSlideTool!=0)cLux_VR_SetHandTool(mlBVRSlideEpoch,mlBVRSlideHand,uint(mlBVRSlideTool));
+        cLux_VR_DoorHandBody(mlBVRSlideEpoch,mlBVRSlideHand,body);cLux_VR_DoorHandCapsule(mlBVRSlideEpoch,mlBVRSlideHand,BunkerVRSlideCapsuleVerdict());
+        if(mlBVRSlideGripPose>=0)
+        {
+            cMatrixf bvrW=body.GetWorldMatrix();
+            cLux_VR_MechGrip(mlBVRSlideEpoch,mlBVRSlideHand,mlBVRSlideGripPose,cMath_MatrixMul(bvrW,mvBVRSlideGripC),
+                cMath_MatrixMul3x3(bvrW,mvBVRSlideGripA),cMath_MatrixMul3x3(bvrW,mvBVRSlideGripO),mvBVRSlideGripSpan,mlBVRSlideGripMode);
+        }
+        cVector3f anchor=cMath_MatrixMul(body.GetWorldMatrix(),mvBVRSlideLocal);
+        cVector3f target=cMath_MatrixMul(grip,mvBVRSlideOffset);
+        if(mbBVRSlideFrozen)
+        {
+            // R88j: the first update with the returned input: re-based where the controller is now (SOMA EO).
+            mbBVRSlideFrozen=false;
+            mvBVRSlideOffset=cMath_MatrixMul(cMath_MatrixInverse(grip),anchor);
+            mvBVRSlidePreviousTarget=anchor;mfBVRSlideSpeed=0;mvMoveAdd=0;return true;
+        }
+        cVector3f delta=target-mvBVRSlidePreviousTarget;
+        // SOMA EO: a tracking discontinuity re-anchors instead of kicking.
+        if(delta.SqrLength()>.12f*.12f)
+        {
+            mvBVRSlideOffset=cMath_MatrixMul(cMath_MatrixInverse(grip),anchor);
+            mvBVRSlidePreviousTarget=anchor;mfBVRSlideSpeed=0;return true;
+        }
+        mvBVRSlidePreviousTarget=target;
+        cVector3f axis=joint.GetPinDir();axis.Normalize();
+        cVector3f separation=target-anchor;
+        float error=cMath_Vector3Dot(axis,separation);
+        iPhysicsJointSlider@ slider=cPhysics_ToJointSlider(joint);
+        if(separation.SqrLength()>.6f*.6f && slider !is null)
+        {
+            // At an authored stop the controller can keep moving while the
+            // wrist stays on the drawer. Only that outward rail component
+            // is unreachable. A sideways departure still releases normally.
+            float distance=slider.GetDistance();
+            if((error>0 && distance>=slider.GetMaxDistance()-.002f) ||
+               (error<0 && distance<=slider.GetMinDistance()+.002f))
+                separation-=axis*error;
+        }
+        if(separation.SqrLength()>.6f*.6f)
+        {
+            BunkerVRSlideClear();cLux_GetPlayer().ChangeState(mlPreviousState);return false;
+        }
+        if(cMath_Abs(error)<.0015f)error=0;
+        // Position-only rail target: the native PID integrates velocity
+        // against the body's measured joint velocity and caps the force.
+        mfBVRSlideSpeed=cMath_Clamp(error*18.f,-mfSlideMaxSpeed,mfSlideMaxSpeed);
+        // Newton slider limits are soft rows. A continuous hand target would
+        // drag a Slide_SetLocked drawer (1.5 mm cap) 3 cm open (mech994-rail),
+        // so never demand speed beyond an authored limit. +pin raises distance.
+        if(slider !is null)
+        {
+            float distance=slider.GetDistance();
+            if((distance>=slider.GetMaxDistance() && mfBVRSlideSpeed>0) ||
+               (distance<=slider.GetMinDistance() && mfBVRSlideSpeed<0))mfBVRSlideSpeed=0;
+        }
+        mvMoveAdd=0;
+        return true;
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		iScrPlayerState_Interact::Init();
+		
+		mfMoveToMouseAddFactor = 1.0f;
+		mfMaxForce = 1000.0f;
+
+		mForcePid.SetErrorNum(10);;
+		mForcePid.p = 6;
+		mForcePid.i = 0;
+		mForcePid.d = 0.1f;
+		
+		msHint = "HintSlider";
+	}	
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// USER SETTINGS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void LoadUserConfig() override
+	{
+		iScrPlayerState_Interact::LoadUserConfig();
+	}
+	
+	void SaveUserConfig() override
+	{
+		iScrPlayerState_Interact::SaveUserConfig();
+	}	
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ENTER MAP
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnMapEnter(cLuxMap @apMap)
+	{
+	
+	}
+	void OnMapLeave(cLuxMap @apMap)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void CreateWorldEntities(cLuxMap @apMap)
+	{
+	
+	}
+	void DestroyWorldEntities(cLuxMap @apMap)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL FUNCTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupSlide()
+	{
+		////////////////////////////////
+		// Get basic params & setup
+		SetupInteractVars();
+		
+		////////////////////////////////
+		// Get extended params
+		mfSlideMaxSpeed = cScript_GetGlobalArgFloat(3);
+		mfSlideSlowDownFactor = cScript_GetGlobalArgFloat(4);
+		mfSlideSpeedFactor = cScript_GetGlobalArgFloat(5);
+		mbLocked = cScript_GetGlobalArgBool(6);
+		msLockedSound = cScript_GetGlobalArgString(7);
+		mbJammed = cScript_GetGlobalArgBool(8);
+		msJammedSound = cScript_GetGlobalArgString(9);
+		msGrabStartSound = cScript_GetGlobalArgString(10);
+		msGrabEndSound = cScript_GetGlobalArgString(11);
+		
+		mfSlidePadMultiplier = cScript_GetGlobalArgFloat(12);
+		if (mfSlidePadMultiplier==0.0f)
+			mfSlidePadMultiplier=1.0f;
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetJammed()
+	{
+		mbJammed = cScript_GetGlobalArgBool(0);
+		msJammedSound = cScript_GetGlobalArgString(1);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnEnterState(int alPrevStateId)
+	{
+		EnterInteractState(alPrevStateId);
+		
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		iPhysicsJoint@ pCurrentJoint = pBody.GetJoint(0);
+		mCurrentJointID = pCurrentJoint.GetID();
+		
+		////////////////////////////////
+		// Player setup
+		cScript_SetGlobalVarBool("Climb_Allowed", false);
+
+		//////////////////////////////
+		//Reset variables
+		mForcePid.Reset();
+
+		mvMoveAdd = cVector2f(0);
+		mvLastMouseAdd =cVector2f(0);
+
+		mfSlideSpeed =0;
+		
+		mfLockedSoundCount = 0.5f;
+
+		/////////////////////////////////
+		//Setup body
+		mbHasGravity = pBody.GetGravity();
+		pBody.SetGravity(false);
+
+		//////////////////////////////
+		//Setup variables
+		mfJammedSoundCount = 0.5f;
+
+		//Get the local position
+		cMatrixf mtxTransformInv = cMath_MatrixInverse(pBody.GetLocalMatrix());
+		mvLocalInteractPos = cMath_MatrixMul(mtxTransformInv ,mvFocusPos);
+		
+		//Position where u sart interacting
+		mvStartInteractPos = mvFocusPos;
+	
+		///////////////////////
+		//Calculate the max distance
+		mfMaxFocusPosDistance = cMath_Vector3Dist(cLux_GetPlayer().GetCamera().GetPosition(), mvFocusPos)*2.0f;
+		
+		mfMaxStartPosDistance = cMath_Vector3Dist(cLux_GetPlayer().GetCamera().GetPosition(), mvStartInteractPos)*1.4f;
+		
+		if (msGrabStartSound!="")
+			cLux_ID_Prop(mPropID).PlaySound("GrabStart",msGrabStartSound,true, true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnLeaveState(int alNextStateId)
+	{
+#if BUNKER_VR
+        BunkerVRSlideClear();
+#endif
+		LeaveInteractState();
+		
+		if(cLux_ID_Prop(mPropID) is null) return;
+	
+		if (msGrabEndSound!="")
+			cLux_ID_Prop(mPropID).PlaySound("GrabEnd",msGrabEndSound,true, true);
+			
+		cLux_ID_Body(mBodyID).SetGravity(mbHasGravity);
+	
+		/////////////////////////////
+		//Resets some general stuff
+		ResetPropInteractVars();
+		
+		////////////////////////////////
+		// Player set back to normal
+		cScript_SetGlobalVarBool("Climb_Allowed", true);
+	}
+		
+	//------------------------------------------------------------
+	
+	void Reset()
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+
+	void Update(float afTimeStep)
+	{		
+#if BUNKER_VR
+        if(!BunkerVRSlidePrepare(afTimeStep))return;
+#endif
+		if(CheckShouldUpdate()==false) return;
+		
+		UpdateHints(afTimeStep);
+		
+		////////////////////////////
+		// Check so interact is still pressed.
+		bool bvrRequireDesktopInput=true;
+#if BUNKER_VR
+        bvrRequireDesktopInput=!mbBVRSlide;
+#endif
+		if (mbToggleModeActive==false && bvrRequireDesktopInput)
+		{
+			if(cInput_IsTriggered(eAction_Interact)==false)
+			{
+				//////////////////////
+				//Change state
+				cLux_GetPlayer().ChangeState(mlPreviousState);				
+				return;
+			}
+		}
+		
+		//////////////////////////
+		//Show no crosshair!
+		Player_SetCrossHairState(eCrossHairState_None);
+		
+		//////////////////////////////
+		//Set up variables
+		iCharacterBody @pCharBody = cLux_GetPlayer().GetCharacterBody();
+		cCamera @pCam = cLux_GetPlayer().GetCamera();
+		iPhysicsBody@ pBody = cLux_ID_Body(mBodyID);
+		iPhysicsJoint@ pCurrentJoint = cLux_ID_Joint(mCurrentJointID);
+
+		cVector3f vUp = pCam.GetUp();
+		cVector3f vRight = pCam.GetRight();
+		cVector3f vForward = pCam.GetForward();
+
+		cVector3f vWorldInteractPos = cMath_MatrixMul(pBody.GetLocalMatrix(), mvLocalInteractPos);
+
+		//////////////////////////////
+		//Check if out of range
+		
+		//This is only in case the object moves where far or is attached to one that moves.
+		float fFocusPosDistance = cMath_Vector3Dist(pCam.GetPosition(), vWorldInteractPos);
+		if(fFocusPosDistance > mfMaxFocusPosDistance)
+		{
+			cLux_GetPlayer().ChangeState(mlPreviousState);
+			return;
+		}
+		
+		float fStartPosDistance = cMath_Vector3Dist(pCam.GetPosition(), mvStartInteractPos);
+		if(fStartPosDistance > mfMaxStartPosDistance)
+		{
+			cLux_GetPlayer().ChangeState(mlPreviousState);
+			return;
+		}
+		
+		
+		//////////////////////////////
+		//Get the speed add.
+		cVector3f vMouseCamDir = vUp * -mvMoveAdd.y + vRight * mvMoveAdd.x;
+		float fSpeedAdd = cMath_Vector3Dot(vMouseCamDir, pCurrentJoint.GetPinDir());
+
+
+		//////////////////////////////
+		//Update speed
+		float fSlowDownSpeed = cMath_Abs(mfSlideSpeed) * 3.0f * mfSlideSlowDownFactor;
+		
+		float fPrevSlideSpeed = mfSlideSpeed;
+		mfSlideSpeed = cMath_IncreaseTo(mfSlideSpeed, afTimeStep * fSlowDownSpeed, 0);
+		if(mvMoveAdd == cVector2f(0))
+		{
+			mfSlideSpeed = 0;
+		}
+		mfSlideSpeed += fSpeedAdd * 600.0f * afTimeStep  * mfSlideSpeedFactor;
+		mfSlideSpeed = cMath_Clamp(mfSlideSpeed, -mfSlideMaxSpeed, mfSlideMaxSpeed);
+#if BUNKER_VR
+        if(mbBVRSlide)mfSlideSpeed=mfBVRSlideSpeed;
+#endif
+
+		//////////////////////////////
+		//Update force
+		cVector3f vBodyVel = pBody.GetLinearVelocity();
+		
+		cVector3f vJointVel = pCurrentJoint.GetPinDir() * cMath_Vector3Dot(pCurrentJoint.GetPinDir(), vBodyVel);
+		cVector3f vWantedVel = pCurrentJoint.GetPinDir() * mfSlideSpeed;
+
+		
+		cVector3f vForce = mForcePid.Output(vWantedVel - vJointVel, afTimeStep) * pBody.GetMass();
+		
+		vForce = cMath_Vector3MaxLength(vForce, mfMaxForce);
+
+		pBody.AddForce(vForce);
+		mvLastForce = vForce;
+		
+		/////////////////////////////////
+		// Locked sound
+		mfLockedSoundCount-=afTimeStep;
+		if(mbLocked && mfSlideSpeed > 0 && vJointVel.SqrLength() > 0.01 && mfLockedSoundCount <= 0)
+		{
+			cLux_ID_Prop(mPropID).PlaySound("InteractLocked",msLockedSound,true, true);
+			mfLockedSoundCount = 0.5f;
+		}
+		
+		/////////////////////////////////
+		// Jammed sound
+		mfJammedSoundCount -= afTimeStep;
+		if(mbJammed && cMath_Abs(mfSlideSpeed) > 0.f && vJointVel.SqrLength() > 0.01f && mfJammedSoundCount <= 0.f)
+		{
+			cLux_ID_Prop(mPropID).PlaySound("InteractJammed", msJammedSound, true, true);
+			mfJammedSoundCount = 0.5f;
+		}
+
+		//Last stuff
+		mvLastMouseAdd = mvMoveAdd;
+		mvMoveAdd = cVector2f(0);
+		
+		/////////////////////////////
+		//Check if focus position is outside of screen.
+		CheckOutsideAtScreenEdgeAndMove(afTimeStep);
+	}
+	
+	//------------------------------------------------------------
+	
+	void PostUpdate(float afTimeStep)
+	{
+	}
+	
+	
+	//------------------------------------------------------------
+		
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool OnAction(int alAction, bool abPressed)
+	{
+		//////////////////////
+		// Accessibility mode
+		if (mbToggleModeActive)
+		{
+			if (abPressed == true &&
+				(alAction == eAction_Interact || alAction == eAction_Throw))
+			{
+				cScript_SetGlobalVarBool("DisableUseItemAction", true);
+				cLux_GetPlayer().ChangeState(mlPreviousState);
+				return false;
+			}
+		}
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	bool OnAnalogInput(int alAnalogId, const cVector3f &in avAmount)
+	{
+		///////////////////////////////////
+		// Looking
+		if(alAnalogId == eAnalogType_Look)
+		{	
+			cVector2f vAmount(avAmount.x, avAmount.y);
+			if(cLux_GetInputHandler().IsYAxisInverted()) vAmount.y = -vAmount.y;
+			if (cLux_GetInputHandler().WasAnalogueInputFromPad())
+				vAmount*=mfSlidePadMultiplier;
+			mvMoveAdd += vAmount;
+			
+			return false;
+		}
+		///////////////////////////////////
+		// Moving
+		else if(alAnalogId == eAnalogType_Move || alAnalogId == eAnalogType_GamepadMove)
+		{
+			if (avAmount.SqrLength() < 0.01) return true;
+			
+			cVector2f vAmount(avAmount.x, avAmount.y*-1);
+			mvMoveAdd += vAmount * mfMoveToMouseAddFactor;
+			return true;
+		}
+		
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	bool OnExitPressed()
+	{
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// BODY CALLBACKS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	bool AllowBuoyancy(iPhysicsBody @apBody)
+	{
+		if(apBody is cLux_ID_Body(mBodyID)) return false;
+		
+		return true;
+	}
+
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// CHARACTER CALLBACK
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void CharBody_GravityCollide(iCharacterBody@ apCharBody, iPhysicsBody@ apBody, cCollideData @apCollideData)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void CharBody_HitGround(iCharacterBody@ apCharBody,const cVector3f &in avVel)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPER METHODS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		apSet.DrawFont(tWString("SlideSpeed:"+mfSlideSpeed+" MoveAdd"+mvMoveAdd), apFont, cVector3f(5,afStartY,0), cVector2f(14), cColor(1,1) );
+		afStartY += 14;
+						
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	cPidControllerVec3 mForcePid;
+	tID mCurrentJointID;
+	
+	//------------------------------------------------------------
+	
+	float mfSlideMaxSpeed;
+	float mfSlideSlowDownFactor;
+	float mfSlideSpeedFactor;
+	tString msLockedSound;
+	tString msJammedSound;
+	tString msGrabStartSound;
+	tString msGrabEndSound;
+	float mfSlidePadMultiplier = 1.0f;
+	
+	//------------------------------------------------------------
+	
+	bool mbHasGravity;
+
+	float mfMaxFocusPosDistance;
+	cVector3f mvLocalInteractPos;
+	
+	float mfMaxStartPosDistance;
+	cVector3f mvStartInteractPos;
+
+	cVector2f mvMoveAdd;
+	cVector2f mvLastMouseAdd;
+	cVector3f mvLastForce;
+
+	float mfSlideSpeed;
+
+	float mfMoveToMouseAddFactor;
+	float mfMaxForce;
+	
+	bool mbLocked;
+	float mfLockedSoundCount;
+	
+	bool mbJammed;
+	float mfJammedSoundCount;
+	
+	//------------------------------------------------------------
+		
+}

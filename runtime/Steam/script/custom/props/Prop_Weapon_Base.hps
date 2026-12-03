@@ -1,0 +1,334 @@
+#include "custom/props/Prop_Pickup.hps"
+#include "script/helpers/helper_modules.hps"
+#include "script/helpers/helper_player.hps"
+#include "custom/helpers/helper_gun.hps"
+
+//------------------------------------------------------------
+
+const tString gsGun_RemoveBulletsAnim = "gun_reload_remove_bullets";
+const tString gsGun_StartAnim = "gun_bullet_check_close";
+const tString gsGun_ReloadAnim = "gun_bullet_check_close";
+
+//------------------------------------------------------------
+
+class cScrPropWeapon_Base : cScrPropPickup
+{
+#if BUNKER_VR
+    [nosave] bool mbBunkerVRLoadedMuzzleValid=false;
+    [nosave] tID m_idBunkerVRLoadedMuzzle=tID_Invalid;
+    [nosave] cMatrixf m_mtxBunkerVRLoadedMuzzle=cMatrixf_Identity;
+
+    void BunkerVRRememberLoadedMuzzle()
+    {
+        mbBunkerVRLoadedMuzzleValid=false;
+        iPhysicsBody@ muzzle=mBaseObj.GetBodyFromName("Body_BulletStart");
+        if(muzzle is null)return;
+        m_idBunkerVRLoadedMuzzle=muzzle.GetID();
+        m_mtxBunkerVRLoadedMuzzle=cMath_MatrixMul(cMath_MatrixInverse(mBaseObj.GetMatrix()),muzzle.GetWorldMatrix());
+        mbBunkerVRLoadedMuzzleValid=true;
+    }
+    void _Global_BunkerVRPublishMuzzleReference()
+    {
+        cScript_SetGlobalReturnBool(false);
+        tString type=Item_GetHeldType(eItemHandlerHand_Right);
+        if((type!="Gun" && type!="Shotgun") || Item_GetHeldState(eItemHandlerHand_Right)!=3 ||
+            Item_GetHeldEntity(eItemHandlerHand_Right)!=mBaseObj.GetName())return;
+        iPhysicsBody@ muzzle=mBaseObj.GetBodyFromName("Body_BulletStart");
+        if(!mbBunkerVRLoadedMuzzleValid || muzzle is null || muzzle.GetID()!=m_idBunkerVRLoadedMuzzle)return;
+        cMatrixf late=cMath_MatrixMul(cMath_MatrixInverse(mBaseObj.GetMatrix()),muzzle.GetWorldMatrix());
+        if(cLux_VR_RoundSaveProbe())
+        {
+            cVector3f early=m_mtxBunkerVRLoadedMuzzle.GetTranslation();
+            LogNewLine("BUNKER_VR_MUZZLE_CAPTURE kind="+(type=="Gun"?0:1)+" early="+early.x+","+early.y+","+early.z+
+                " lateShift="+(late.GetTranslation()-early).Length());
+            // Read-only private capture: authored XML flags do not establish
+            // the enabled/collision role of the actual held instance.
+            for(int bodyIndex=0;bodyIndex<mBaseObj.GetBodyNum() && bodyIndex<8;++bodyIndex)
+            {
+                iPhysicsBody@ body=mBaseObj.GetBody(bodyIndex);
+                if(body !is null)LogNewLine("BUNKER_VR_HELD_GUN_BODY kind="+(type=="Gun"?0:1)+" name="+body.GetName()+
+                    " mass="+body.GetMass()+" enabled="+body.GetEnabled()+" collide="+body.GetCollide()+
+                    " staticProp="+mBaseObj.GetStaticPhysics());
+            }
+        }
+        // Native load-frame data was captured before attachment animation
+        // repeatedly composed body transforms. Preserve that original frame.
+        cScript_SetGlobalReturnBool(cLux_VR_PublishGunMuzzleReference(cLux_VR_GetEpoch(),type=="Gun"?0:1,
+            mBaseObj.GetID(),muzzle.GetID(),m_mtxBunkerVRLoadedMuzzle));
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// INIT
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void Init()
+	{
+		cScrPropPickup::Init();
+		
+		msPrevAnimState = "";
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld@ apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		cScrPropPickup::SetupAfterLoad(apWorld, apVars, apInstanceVars);
+#if BUNKER_VR
+        BunkerVRRememberLoadedMuzzle();
+#endif
+		
+		//////////////////////
+		// Make sure an animation is active (so the cylinder rotation works)
+		cAnimationState@ pState = mBaseObj.GetMeshEntity().GetAnimationStateFromName(gsGun_StartAnim);
+		if (pState !is null)
+		{
+			mBaseObj.PlayAnimation(gsGun_StartAnim, 0.f, false);
+			pState.SetRelativeTimePosition(0.95f);
+		}
+	}
+		
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// SAVE/LOAD
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+#if BUNKER_VR
+    void BunkerVRCheckpointHeldWeapon()
+    {
+        if(!cLux_VR_MotionControlsActive() || !BunkerVRCarrierOwnsWeaponState())return;
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(
+            cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler !is null)handler.BunkerVRCheckpointGun(cLux_VR_GetEpoch(),mBaseObj.GetID(),mBaseObj.GetName());
+    }
+
+#endif
+	void Save()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void Load()
+	{
+	}
+
+
+	//------------------------------------------------------------
+
+	///////////////////////////////
+	// GLOBAL
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void _Global_OnMapLeave()
+	{
+		Save();
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnMapEnter()
+	{
+#if BUNKER_VR
+        if(!BunkerVRCarrierOwnsWeaponState())
+#endif
+		Load();
+#if BUNKER_VR
+        if(mbBunkerVRCarrierCommitted)mbBunkerVRWeaponStateOwned=true;
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_CopyValues()
+	{
+		UpdateBulletVisibility();
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemStartPutAway() 
+	{
+		Save();
+	}		
+	void _Global_OnItemPutAway(){}
+
+	void _Global_OnHeldItemDrop()
+	{
+		Save();
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_OnItemTakenOut()
+	{	
+		// Native hand entities load the shared map-transfer cache.
+#if BUNKER_VR
+        // A committed physical carrier already owns the copied/restored
+        // native item state. Recovery must not overwrite its live mechanism
+        // with another actor's last shared cache snapshot.
+        if(!BunkerVRCarrierOwnsWeaponState())
+#endif
+		Load();
+#if BUNKER_VR
+        if(mbBunkerVRCarrierCommitted)mbBunkerVRWeaponStateOwned=true;
+#endif
+		
+		UpdateBulletVisibility();
+		mBaseObj.SetAnimationCallbackActive(true);
+		
+		//////////////////
+		// Don't float magically in the air!
+		cMeshEntity@ pMeshEnt = mBaseObj.GetMeshEntity();
+		if (pMeshEnt !is null)
+		{
+			pMeshEnt.SetRenderFlagBit(eRenderableFlag_VisibleInReflection, false);
+			pMeshEnt.SetRenderFlagBit(eRenderableFlag_VisibleInNonReflection, true);
+			pMeshEnt.SetRenderFlagBit(eRenderableFlag_ShadowCaster, true);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanFire()
+	{
+		cScript_SetGlobalReturnBool(true);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetHasSpentBullets()
+	{
+		cScript_SetGlobalReturnBool(false);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetFullyLoaded()
+	{
+		cScript_SetGlobalReturnBool(GetFullyLoaded());
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_TriggerEvent()
+	{
+		HandleEvent(eGunEvent(cScript_GetGlobalArgInt(0)));
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetReloadAnimationDone()
+	{
+		cAnimationState@ pState = mBaseObj.GetMeshEntity().GetAnimationStateFromName(gsGun_ReloadAnim);
+		bool bRet = pState !is null && pState.IsActive() ? pState.GetTimePosition() >= 1.f : true;
+		
+		cScript_SetGlobalReturnBool(bRet);
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// GENERAL
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep)
+	{		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnAfterAnimationUpdate(cMeshEntity@ apFunctions, float afTimeStep)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+		if (abX)
+		{
+			UpdateBulletVisibility();
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnRecieveMessage(int alMessageId, cLuxEntityMessageData @apData)
+	{
+		/////////////////
+		// Message event
+		if (alMessageId == eLuxEntityMessage_AnimationMessageEvent)
+		{
+			HandleEvent(eGunEvent(apData.mlX));
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	void HandleEvent(eGunEvent aEvent)
+	{
+		//////////////////
+		// Bullets were emptied!
+		if (aEvent == eGunEvent_EmptyBullets)
+		{
+			UpdateBulletVisibility();
+		}
+		
+		//////////////////
+		// Hide reload bullet and enable real one
+		else if (aEvent == eGunEvent_HideReloadBullet)
+		{
+			UpdateBulletVisibility();		
+		}
+	}	
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPERS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void UpdateBulletVisibility()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	bool GetFullyLoaded()
+	{
+		Error("GetFullyLoaded() Not implemented for "+mBaseObj.GetName());
+		return true;
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// PROPERTIES
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	tString msPrevAnimState;
+	
+	//------------------------------------------------------------
+}

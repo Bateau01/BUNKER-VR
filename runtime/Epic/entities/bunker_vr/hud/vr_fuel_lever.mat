@@ -1,0 +1,12 @@
+<Material>
+    <Main Type="soliddiffuse" DepthTest="true" PhysicsMaterial="Default" />
+    <TextureUnits>
+        <Diffuse File="entities/bunker/special/fuel_storage/fuel_storage.dds" Type="2D" MipMaps="true" />
+        <NMap File="entities/bunker/special/fuel_storage/fuel_storage_nrm.dds" Type="2D" MipMaps="true" />
+        <Specular File="entities/bunker/special/fuel_storage/fuel_storage_spec.dds" Type="2D" MipMaps="true" />
+        <Illumination File="entities/bunker/special/fuel_storage/fuel_storage.dds" Type="2D" MipMaps="true" />
+    </TextureUnits>
+    <SpecificVariables>
+        <Var Name="IlluminationBrightness" Value="2" />
+    </SpecificVariables>
+</Material>

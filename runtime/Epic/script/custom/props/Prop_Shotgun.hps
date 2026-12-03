@@ -1,0 +1,1698 @@
+#include "custom/props/Prop_Weapon_Base.hps"
+#include "custom/helpers/helper_items.hps"
+
+//------------------------------------------------------------
+
+const int glShotgun_MagazineCapacity = 6;
+
+const tString gsShotgun_ChamberShellMesh_Unspent = "m_Shotgun_Shell_01";
+const tString gsShotgun_ChamberShellMesh_Spent = "m_Shotgun_Shell_Spent_01";
+const tString gsShotgun_MagazineShell = "m_Shotgun_Shell_Static";
+const tString gsShotgun_ReloadShell = "m_Shotgun_Shell_02";
+
+//------------------------------------------------------------
+
+class cScrPropShotgun : cScrPropWeapon_Base
+{
+#if BUNKER_VR
+
+    void OnAfterAnimationUpdate(cMeshEntity@ mesh, float timeStep) override
+    {
+        cScrPropWeapon_Base::OnAfterAnimationUpdate(mesh, timeStep);
+        BunkerVRUpdateAuxParts(mesh);
+        bool hadChamber=mbChamberedShell;
+        BunkerVRUpdatePump(mesh);
+        BunkerVRShellSeriesUpdate();
+        BunkerVRUpdateLoadingFlap164(mesh);
+        bool racked=!hadChamber && mbChamberedShell;
+        int beforeLoad=mlMagazineCount;
+        BunkerVRTryInsertRound(mesh);
+        BunkerVRShotgunHints(mesh,timeStep,racked,mlMagazineCount>beforeLoad);
+        BunkerVRUpdateTrigger(mesh);
+    }
+
+#endif
+#if BUNKER_VR
+
+    [nosave] uint mlBunkerVRMechanicalSoundProbeCount = 0;
+    [nosave] bool mbBunkerVRMechanicalSoundProbeOK = true;
+    [nosave] uint mlBunkerVRMechanicalSoundLogs = 0;
+    void BunkerVRMechanicalSound(const tString &in event)
+    {
+        // Native world owns and retires this attached one-shot. Never retain
+        // the returned sound pointer beyond this call or across map changes.
+        bool played=false;
+        if(event=="weapons/shotgun/ammo_check_start" || event=="weapons/shotgun/ammo_check_end")
+        {
+            tString phase=event=="weapons/shotgun/ammo_check_start"?"start":"end";
+            tString clip="check_"+phase+"_"+cMath_RandRectl(1,4);
+            cSoundEntry@ sound=cSound_PlayGuiStream("bunker_vr/shotgun/"+clip+".wav",false,.7f,cVector3f(0),eSoundEntryType_World);
+            played=sound !is null;
+        }
+        else
+        {
+            cSoundEntity@ sound=mBaseObj.PlaySound("BunkerVR_Mechanical",event,true,true);
+            played=sound !is null;
+        }
+        // R37 U3 row 15: bounded record of every mechanical sound played (the 1421 log could
+        // not say which pump sounds a rack played). 160 lines per weapon entity per session.
+        if(mlBunkerVRMechanicalSoundLogs<160)
+        {
+            ++mlBunkerVRMechanicalSoundLogs;
+            LogNewLine("BunkerVR mechanical sound: "+event+" entity="+mBaseObj.GetName()+" played="+played);
+        }
+        if (cLux_VR_RoundSaveProbe())
+        {
+            ++mlBunkerVRMechanicalSoundProbeCount;
+            mbBunkerVRMechanicalSoundProbeOK = played && mbBunkerVRMechanicalSoundProbeOK;
+        }
+    }
+    bool BunkerVRControlsThisWeapon()
+    {
+        return cLux_VR_MotionControlsActive() &&
+            Item_GetHeldType(eItemHandlerHand_Right) == "Shotgun" &&
+            Item_GetHeldEntity(eItemHandlerHand_Right) == mBaseObj.GetName();
+    }
+    bool BunkerVRHeldForInsertion()
+    {
+        return cLux_VR_InteractionEnabled() && BunkerVRControlsThisWeapon();
+    }
+    bool BunkerVRManualWeaponAllowed()
+    {
+        if(!BunkerVRHeldForInsertion() || cLux_GetGamePaused() || !Player_GetCanEquipItems() || Player_GetUnderwater() ||
+           Item_GetHeldState(eItemHandlerHand_Right)!=3)return false;
+        int state=cLux_GetPlayer().GetCurrentStateId();
+        if(state!=ePlayerState_Normal && state!=ePlayerState_Custom_UsingShotgun_Aim)return false;
+        uint64 epoch=cLux_VR_GetEpoch();tID id=mBaseObj.GetID();
+        // Original read-only reload-state permission/animation query, also
+        // used by native normal-state check-ammo. No native animation starts.
+        bool permitted=Player_CanCheckGunAmmo("Shotgun");
+        return permitted && epoch==cLux_VR_GetEpoch() && cLux_ID_Prop(id) is mBaseObj;
+    }
+    // 1134 reload redesign: after the native load commit, a graphics-only
+    // cartridge (no entity, script, body or inventory) travels along the live
+    // socket axis from where it was captured to seated (revolver) or into the
+    // magazine (shotgun) over 0.18 s. The revolver's loaded chamber stays
+    // hidden under it, and the native ReloadEnd cylinder step follows the
+    // travel. Old-world meshes are dropped, never queried or destroyed.
+    [nosave] cMeshEntity@ mBunkerVRSeatMesh=null;
+    [nosave] tID mBunkerVRSeatID=tID_Invalid;
+    [nosave] uint64 mlBunkerVRSeatEpoch=0;
+    [nosave] uint mlBunkerVRSeatStart=0;
+    [nosave] float mfBunkerVRSeatTime=-1.f,mfBunkerVRSeatFrom=0.f,mfBunkerVRSeatTo=0.f;
+    [nosave] int mlBunkerVRSeatChamber=-1;
+    bool BunkerVRSeatTarget(cMeshEntity@ mesh,cMatrixf &out target)
+    {
+        target=cMatrixf_Identity;
+        if(mesh is null)return false;
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cBoneState@ shell=mesh.GetBoneStateFromName("j_shell_reload");
+        cNode3D@ parent=shell is null?null:shell.GetParent();
+        cMatrixf local=cMatrixf_Identity;
+        return parent !is null && cLux_VR_ShotgunLoadingPose(local) &&
+            cLux_VR_WeaponSocketFrame(cMath_MatrixMul(parent.GetWorldMatrix(),local),target);
+    }
+    void BunkerVRSeatVisualEnd()
+    {
+        bool live=mlBunkerVRSeatEpoch==cLux_VR_GetEpoch();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        if(live && map !is null && mBunkerVRSeatMesh !is null && cLux_ID_MeshEntity(mBunkerVRSeatID) is mBunkerVRSeatMesh)
+            map.GetWorld().DestroyMeshEntity(mBunkerVRSeatMesh);
+        @mBunkerVRSeatMesh=null;mBunkerVRSeatID=tID_Invalid;mlBunkerVRSeatEpoch=0;
+        bool played=mfBunkerVRSeatTime>=0.f;
+        mfBunkerVRSeatTime=-1.f;
+        int chamber=mlBunkerVRSeatChamber;mlBunkerVRSeatChamber=-1;
+        if(!played || !live)return;
+        // The shell is inside the magazine; nothing else is shown.
+    }
+    void BunkerVRSeatVisualBegin(int chamber,float from,float to)
+    {
+        BunkerVRSeatVisualEnd();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        cMeshEntity@ gun=mBaseObj.GetMeshEntity();
+        cMatrixf target=cMatrixf_Identity;
+        mlBunkerVRSeatChamber=chamber;mfBunkerVRSeatTime=0.f;mfBunkerVRSeatFrom=from;mfBunkerVRSeatTo=to;
+        mlBunkerVRSeatStart=cSystem_GetApplicationTime();mlBunkerVRSeatEpoch=cLux_VR_GetEpoch();
+        if(map is null || !BunkerVRSeatTarget(gun,target))return;
+        cMesh@ round=cResources_CreateMesh("entities/bunker_vr/ammunition/shotgun_live.msh");
+        if(round is null)return;
+        cMeshEntity@ entity=map.GetWorld().CreateMeshEntity("BunkerVR_Seat_"+mlBunkerVRSeatEpoch+"_"+mBaseObj.GetName(),round,false);
+        if(entity is null){cResources_DestroyMesh(round);return;}
+        entity.SetIsOccluder(false);
+        entity.SetRenderFlagBit(eRenderableFlag_VisibleInReflection,false);
+        @mBunkerVRSeatMesh=entity;mBunkerVRSeatID=entity.GetID();
+        BunkerVRSeatVisualStep(gun);
+    }
+    void BunkerVRSeatVisualStep(cMeshEntity@ mesh)
+    {
+        if(mfBunkerVRSeatTime<0.f)return;
+        if(mlBunkerVRSeatEpoch!=cLux_VR_GetEpoch())
+        {@mBunkerVRSeatMesh=null;mBunkerVRSeatID=tID_Invalid;mfBunkerVRSeatTime=-1.f;mlBunkerVRSeatChamber=-1;return;}
+        cMatrixf target=cMatrixf_Identity;
+        if(!BunkerVRControlsThisWeapon() || !BunkerVRSeatTarget(mesh,target)){BunkerVRSeatVisualEnd();return;}
+        mfBunkerVRSeatTime=float(cSystem_GetApplicationTime()-mlBunkerVRSeatStart)*.001f;
+        float t=cMath_Clamp(mfBunkerVRSeatTime/.18f,0.f,1.f);
+        float eased=t*(2.f-t);
+        float base=mfBunkerVRSeatFrom+(mfBunkerVRSeatTo-mfBunkerVRSeatFrom)*eased;
+        cMatrixf pose=target;pose.SetTranslation(cMath_MatrixMul(target,cVector3f(base,0,0)));
+        if(mBunkerVRSeatMesh !is null && cLux_ID_MeshEntity(mBunkerVRSeatID) is mBunkerVRSeatMesh)
+        {
+            mBunkerVRSeatMesh.SetWorldMatrix(pose);
+            // R37 U1 row 17: drawn on the gun as drawn (held render shift) on every render.
+            cLux_VR_LatchHeldDisplay(cLux_VR_GetEpoch(),1,mBunkerVRSeatID);
+        }
+
+        if(t>=1.f)BunkerVRSeatVisualEnd();
+    }
+
+    // R13 aligned shell (graphics-only, as the seating travel): shown on the
+    // port axis while the held round is hidden; the ItemHandler sweeps it if
+    // the shotgun leaves the right hand while aligned.
+    [nosave] bool mbBunkerVRShellAligned=false;
+    [nosave] uint64 mlBunkerVRShellTicket=0,mlBunkerVRShellEpoch=0;
+    [nosave] tID mBunkerVRShellActor=tID_Invalid,mBunkerVRShellMeshID=tID_Invalid;
+    [nosave] cMeshEntity@ mBunkerVRShellMesh=null;
+    [nosave] float mfBunkerVRShellTick=1.f;
+    [nosave] bool mbBunkerVRShellCommitTry=false;
+    void BunkerVRShellAlignShow(const cMatrixf &in target,float depth)
+    {
+        if(mBunkerVRShellMesh is null || cLux_ID_MeshEntity(mBunkerVRShellMeshID) !is mBunkerVRShellMesh)return;
+        cMatrixf pose=target;pose.SetTranslation(cMath_MatrixMul(target,cVector3f(depth,0,0)));
+        mBunkerVRShellMesh.SetWorldMatrix(pose);
+        // R37 U1 row 17: drawn on the gun as drawn (held render shift) on every render.
+        cLux_VR_LatchHeldDisplay(cLux_VR_GetEpoch(),1,mBunkerVRShellMeshID);
+    }
+    void BunkerVRShellAlignBegin(iScrItemHandler_Interface@ handler,uint64 ticket,const cMatrixf &in target)
+    {
+        mbBunkerVRShellAligned=true;mlBunkerVRShellTicket=ticket;mlBunkerVRShellEpoch=cLux_VR_GetEpoch();mfBunkerVRShellTick=1.f;
+        mBunkerVRShellActor=handler.BunkerVRHeldRoundActorID();
+        cLuxProp@ actor=cLux_ID_Prop(mBunkerVRShellActor);
+        if(actor !is null && actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(false);
+        cLuxMap@ map=cLux_GetCurrentMap();
+        cMesh@ round=map is null?null:cResources_CreateMesh("entities/bunker_vr/ammunition/shotgun_live.msh");
+        cMeshEntity@ entity=round is null?null:map.GetWorld().CreateMeshEntity("BunkerVR_ShellAlign_"+mlBunkerVRShellEpoch+"_"+mBaseObj.GetName(),round,false);
+        if(round !is null && entity is null)cResources_DestroyMesh(round);
+        if(entity !is null)
+        {
+            entity.SetIsOccluder(false);
+            entity.SetRenderFlagBit(eRenderableFlag_VisibleInReflection,false);
+            @mBunkerVRShellMesh=entity;mBunkerVRShellMeshID=entity.GetID();
+        }
+        handler.BunkerVRRegisterShellAlign(mBunkerVRShellMeshID,mBunkerVRShellActor);
+        BunkerVRShellAlignShow(target,.0454105921f);
+    }
+    void BunkerVRShellAlignEnd(bool committed)
+    {
+        bool live=mlBunkerVRShellEpoch==cLux_VR_GetEpoch();
+        cLuxMap@ map=cLux_GetCurrentMap();
+        if(live && map !is null && mBunkerVRShellMesh !is null && cLux_ID_MeshEntity(mBunkerVRShellMeshID) is mBunkerVRShellMesh)
+            map.GetWorld().DestroyMeshEntity(mBunkerVRShellMesh);
+        if(live && !committed)
+        {
+            cLuxProp@ actor=cLux_ID_Prop(mBunkerVRShellActor);
+            if(actor !is null && actor.GetMeshEntity() !is null)actor.GetMeshEntity().SetVisible(true);
+        }
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler !is null)handler.BunkerVRClearShellAlign();
+        if(live)cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(),committed);
+        @mBunkerVRShellMesh=null;mBunkerVRShellMeshID=tID_Invalid;mBunkerVRShellActor=tID_Invalid;
+        mbBunkerVRShellAligned=false;mlBunkerVRShellTicket=0;mlBunkerVRShellEpoch=0;
+    }
+    void BunkerVRShellAlignGuard(cMeshEntity@ mesh)
+    {
+        if(!mbBunkerVRShellAligned){mbBunkerVRShellCommitTry=false;return;}
+        if(mbBunkerVRShellCommitTry){mbBunkerVRShellCommitTry=false;BunkerVRShellAlignEnd(false);return;}
+        if(mlBunkerVRShellEpoch!=cLux_VR_GetEpoch())
+        {
+            // Old-world references are dropped, never queried or destroyed.
+            @mBunkerVRShellMesh=null;mBunkerVRShellMeshID=tID_Invalid;mBunkerVRShellActor=tID_Invalid;
+            mbBunkerVRShellAligned=false;mlBunkerVRShellTicket=0;mlBunkerVRShellEpoch=0;return;
+        }
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null || mesh is null || !BunkerVRManualWeaponAllowed() ||
+           handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"ShotgunAmmunition")!=mlBunkerVRShellTicket)
+            BunkerVRShellAlignEnd(false);
+    }
+    bool BunkerVRUpdateShotgunRoundContact157(cMeshEntity@ mesh)
+    {
+        uint64 epoch=cLux_VR_GetEpoch();tID gun=mBaseObj.GetID();
+        if(mesh is null || !BunkerVRControlsThisWeapon())
+        {cLux_VR_ClearShotgunRoundContact157(epoch,gun);return false;}
+        // Preserve the explicit old logical-reservation diagnostic. It has
+        // no physical actor and cannot certify any physical port contact.
+        if(cLux_VR_RoundSaveProbe() && !cLux_VR_PhysicalRoundSourceProbe())
+        {cLux_VR_ClearShotgunRoundContact157(epoch,gun);return true;}
+        cLuxMap@ map=mBaseObj.GetMap();
+        if(map is null){cLux_VR_ClearShotgunRoundContact157(epoch,gun);return false;}
+        // Exact rigid source groups in shotgun_round_contact_157.generated.h.
+        // Each live native bone frame owns its own complete authored surface.
+        array<tString> parts={"j_trench_shotgun","j_pump","j_trigger","j_pump_chamber",
+            "j_ring_stock","j_ring_front","j_chamber_box","j_chamber_shell_guard","j_hammer"};
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        for(uint part=0;part<parts.length();++part)
+        {
+            cBoneState@ bone=mesh.GetBoneStateFromName(parts[part]);cMatrixf frame=cMatrixf_Identity;
+            if(bone is null || !cLux_VR_WeaponSocketFrame(bone.GetWorldMatrix(),frame) ||
+               !cLux_VR_UpdateShotgunRoundContact157(epoch,map.GetPhysicsWorld(),gun,part,frame))
+            {cLux_VR_ClearShotgunRoundContact157(epoch,gun);return false;}
+        }
+        return epoch==cLux_VR_GetEpoch();
+    }
+    void BunkerVRTryInsertRound(cMeshEntity@ mesh)
+    {
+        BunkerVRSeatVisualStep(mesh);
+        BunkerVRShellAlignGuard(mesh);
+        if(!BunkerVRManualWeaponAllowed() || mesh is null)
+        {cLux_VR_ClearShotgunRoundContact157(cLux_VR_GetEpoch(),mBaseObj.GetID());return;}
+        iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if (handler is null) return;
+        uint gunHand=cLux_VR_GunPhysicalHand(cLux_VR_GetEpoch(),1);
+        if(gunHand>1)return;
+        uint64 ticket = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "ShotgunAmmunition");
+        if(ticket==0)
+        {cLux_VR_ClearShotgunRoundContact157(cLux_VR_GetEpoch(),mBaseObj.GetID());return;}
+        if(!BunkerVRUpdateShotgunRoundContact157(mesh))return;
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cBoneState@ shell = mesh.GetBoneStateFromName("j_shell_reload");
+        cNode3D@ parent = shell is null ? null : shell.GetParent();
+        cMatrixf local = cMatrixf_Identity, target = cMatrixf_Identity;
+        bool valid = parent !is null && cLux_VR_ShotgunLoadingPose(local);
+        if (valid) valid = cLux_VR_WeaponSocketFrame(cMath_MatrixMul(parent.GetWorldMatrix(), local), target);
+        bool eligible = valid && mfBunkerVRSeatTime < 0.f && mlMagazineCount >= 0 && mlMagazineCount < glShotgun_MagazineCapacity;
+        // R13 (user design, 1142 report #13): a shell brought to the loading
+        // port is ALIGNED on the port axis (nose at the mouth); the shell
+        // hand's motion along that axis pushes it in or back. Two-thirds
+        // inside, the native load commits and the rest of the travel plays.
+        // Pulled back out or 7 cm off the axis, it returns to the hand.
+        if (mbBunkerVRShellAligned)
+        {
+            float depth = 0.f;
+            uint travel = eligible && ticket == mlBunkerVRShellTicket ?
+                cLux_VR_RoundInsertionTravel(cLux_VR_GetEpoch(), ticket, target, depth) : 0;
+            if (travel == 0) { BunkerVRShellAlignEnd(false); return; }
+            BunkerVRShellAlignShow(target, depth);
+            if (depth < mfBunkerVRShellTick - .008f) { mfBunkerVRShellTick = depth; cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 1); }
+            if (travel == 1) return;
+            // A refused commit is ended by the guard on the next update (the
+            // commit-attempt flag). The commit line is kept verbatim for the shell probe.
+            mbBunkerVRShellCommitTry = true;
+        if (!handler.BunkerVRCommitHeldRound(ticket, mBaseObj.GetID(), "ShotgunAmmunition")) return;
+            mbBunkerVRShellCommitTry = false;
+            ++mlMagazineCount;
+            handler.BunkerVRFinishRoundInsertion(ticket,mBaseObj.GetID(),"ShotgunAmmunition");
+            BunkerVRShellAlignEnd(true);
+            BunkerVRMechanicalSound("weapons/shotgun/load_bullet");
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 2);
+            // The rest of the way: fully inside the magazine, one length past the mouth.
+            BunkerVRSeatVisualBegin(-1, depth, -.0454105921f);
+            // A manually loaded magazine remains unchambered until a physical
+            // pump. Do not arm the desktop reload's map-transfer auto-chamber flag.
+            UpdateBulletVisibility();
+            Save();
+            return;
+        }
+        if (!cLux_VR_RoundInsertion(cLux_VR_GetEpoch(), ticket, 1, 0, eligible, target)) return;
+        if (!cLux_VR_RoundInsertionBeginTravel(cLux_VR_GetEpoch(), target))
+        { cLux_VR_RoundInsertionEndTravel(cLux_VR_GetEpoch(), false); return; }
+        BunkerVRShellAlignBegin(handler, ticket, target);
+        BunkerVRShellSeriesBegin();   // R88k: native reload_start, once per loading series
+        cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), 1-gunHand, 1);
+    }
+
+    void _Global_BunkerVRAmmoDrawProbeSetup()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!cLux_VR_RoundSaveProbe() || mBaseObj.GetName()!=
+            "BunkerVR_HipFixture_"+cLux_VR_GetEpoch()+"_1")return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null)return;
+        bool enabled=cScript_GetGlobalArgBool(0);
+        BunkerVRUpdatePump(mesh);
+        mlMagazineCount=enabled?0:glShotgun_MagazineCapacity;
+        mbChamberedShell=false;mbBunkerVRSpentShell=false;UpdateBulletVisibility();
+        cScript_SetGlobalReturnBool(true);
+    }
+
+    void _Global_BunkerVRInsertionProbe()
+    {
+        if (!cLux_VR_RoundSaveProbe() || mBaseObj.GetName() != "BunkerVR_HipFixture_" + cLux_VR_GetEpoch() + "_1") return;
+        iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if (handler is null) return;
+        cMeshEntity@ mesh = mBaseObj.GetMeshEntity();
+        if (mesh is null) return;
+        cMatrixf target = cMatrixf_Identity;
+        bool ok = true;
+        uint soundCount = mlBunkerVRMechanicalSoundProbeCount;
+        int savedMagazine = 0; bool savedChambered = false;
+        MapTransfer_LoadState_Shotgun(savedMagazine, savedChambered);
+        bool savedSpent=MapTransfer_LoadState_ShotgunSpent();
+        float savedHammer=MapTransfer_LoadState_ShotgunHammer();
+        float savedPump=0.f;bool savedRear=false,savedCheck=false;
+        MapTransfer_LoadState_ShotgunPump(savedPump,savedRear,savedCheck);
+        mlMagazineCount = 0; mbChamberedShell = false;
+        cMatrixf local = cMatrixf_Identity;
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        cNode3D@ parent = mesh.GetBoneStateFromName("j_shell_reload").GetParent();
+        ok = cLux_VR_ShotgunLoadingPose(local) && cLux_VR_WeaponSocketFrame(cMath_MatrixMul(parent.GetWorldMatrix(), local), target);
+        float length=1==0?.0493561514f:.0454105921f;
+        // 1134 reload redesign: outside the capture zone, then two in-zone
+        // samples of one continuous approach load (src/round_insertion.h).
+        array<float> depths = {length+.08f,length+.04f,length+.02f};
+        for (uint i=0;i<depths.length();++i)
+        {
+            ok = cLux_VR_RoundInputPlace(1, target, depths[i]) && ok;
+            BunkerVRTryInsertRound(mesh);
+            if (i+1 < depths.length()) ok = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "ShotgunAmmunition") != 0 &&
+                ItemType_GetCountInInventory("ShotgunAmmunition") == 3 && ok;
+        }
+        ok = mfBunkerVRSeatTime >= 0.f && ok;   // the seating travel started
+        BunkerVRSeatVisualEnd();
+        ok = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "ShotgunAmmunition") == 0 &&
+            ItemType_GetCountInInventory("ShotgunAmmunition") == 2 && ok;
+        ok = mlMagazineCount == 1 && !mbChamberedShell && ok;
+        uint64 blocked = handler.BunkerVRBeginHeldRound();
+        ok = blocked != 0 && ok;
+        mlMagazineCount=glShotgun_MagazineCapacity;
+        for (uint i=0;i<depths.length();++i)
+        {
+            ok = cLux_VR_RoundInputPlace(1, target, depths[i]) && ok;
+            BunkerVRTryInsertRound(mesh);
+        }
+        ok = handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "ShotgunAmmunition") == blocked &&
+            ItemType_GetCountInInventory("ShotgunAmmunition") == 2 && ok;
+        ok = mlBunkerVRMechanicalSoundProbeCount == soundCount + 1 &&
+            mbBunkerVRMechanicalSoundProbeOK && ok;
+        handler.BunkerVRCancelHeldRound();
+        MapTransfer_SaveState_Shotgun(savedMagazine, savedChambered);
+        MapTransfer_SaveState_ShotgunSpent(savedSpent);
+        MapTransfer_SaveState_ShotgunHammer(savedHammer);
+        MapTransfer_SaveState_ShotgunPump(savedPump,savedRear,savedCheck);
+        cScript_SetGlobalReturnBool(ok);
+    }
+    // Mechanical values belong to this weapon; input ownership is transient.
+    // Deserializing/reacquiring a hand must not rack or chamber a round.
+    float mfBunkerVRPumpPosition = 0.f;
+    [nosave] float mfBVRInspectTime=0.f,mfBVRInspectOrigin=-1.f;
+    [nosave] bool mbBVRInspectShown=false;
+    bool mbBunkerVRPumpRear = false;
+    [nosave] bool mbBunkerVRPumpOwned = false;
+    [nosave] uint64 mlBunkerVRPumpEpoch = 0;
+    [nosave] uint64 mlBunkerVREjected = 0;
+    bool mbBunkerVRCheckSoundOpen = false;
+    // R37 U3 row 15: the furthest travel of the current stroke from the front (0 at rest).
+    // Transient: a loaded mid-stroke pump re-seeds it from its first accepted position.
+    [nosave] float mfBunkerVRStrokeMax = 0.f;
+    [nosave] float mfBunkerVRLoadingFlap164 = 0.f;
+    [nosave] float mfBunkerVRPumpTarget = 0.f;
+    [nosave] uint mlBunkerVRDetentReports = 0;
+    [nosave] int mlBunkerVRRackTake = 0;
+    [nosave] uint mlBunkerVRRackSounds = 0;
+
+    void BunkerVRShotgunRackSound(bool rear)
+    {
+        // Pair the two cuts from the same native recording. An interrupted
+        // rack leaves its front cut until the slide actually returns home.
+        if(rear || mlBunkerVRRackTake==0)mlBunkerVRRackTake=cMath_RandRectl(1,5);
+        tString clip=(rear?"rack_rear_":"rack_front_")+mlBunkerVRRackTake;
+        cSoundEntry@ entry=cSound_PlayGuiStream("bunker_vr/shotgun/"+clip+".wav",false,.349f,cVector3f(0),eSoundEntryType_World);
+        if(mlBunkerVRRackSounds<120)
+        {
+            ++mlBunkerVRRackSounds;
+            LogNewLine("BunkerVR shotgun rack clip: "+clip+" entity="+mBaseObj.GetName()+" played="+(entry !is null));
+        }
+        if(!rear)mlBunkerVRRackTake=0;
+    }
+
+    // R88k native sound parity: the shotgun reload series (PlayerState_UsingShotgun_Reload). Natively a reload
+    // starts with player_shotgun_reload_start_rarm (weapons/shotgun/reload_start) as Henri brings the gun to the
+    // loading hold, then one load_bullet per shell (VR: the port commit, unchanged), then EndReload: with no
+    // chambered shell the pump variant (reload_rack; VR: the physical rack, cut from the same recording), with one
+    // the simple variant (reload_start again; no VR moment: a VR series has no end gesture of its own when no rack
+    // follows). VR: the first shell aligned at the port starts the series (alignment needs a free magazine slot and
+    // a held shell, as native SetupReload needs capacity and ammunition); a rack reaching the rear stop, a chamber
+    // check (its ammo_check_start) or the gun leaving the hand ends it. Played outside BunkerVRMechanicalSound, so its probe counts and the fixture's
+    // shotgun rack/check sequences (_shotgun_sounds) stay the mechanism's own sounds. No AI rule
+    // (sounds/ai_reaction_sounds.dat reacts to "impact"/"scrape" only; the native reload broadcasts nothing).
+    // R88l (audit finding 9): the series is one loading SESSION, as native reload_start plays once per reload. It
+    // ended at a rear-stop LEVEL (every update while the slide was held back: reload_start per shell) and never at a
+    // shot (top up, fire, load again: no reload_start). It now ends on events: the slide reaching the rear stop
+    // (a rack), a chamber check starting, a live shot (the spent-case edge), the gun leaving the hand, or loading
+    // stopping (2 s real time with no shell in this gun's loading hand and none aligned or committed; rate neutral).
+    [nosave] bool mbBVRShellSeries=false;
+    [nosave] uint mlBVRShotgunFoleyLogs=0;
+    [nosave] bool mbBVRShellSeriesRear=false,mbBVRShellSeriesCheck=false,mbBVRShellSeriesSpent=false;
+    [nosave] uint mlBVRShellSeriesActive=0;
+    void BunkerVRShellSeriesActivity()
+    {
+        if(mbBVRShellSeries)mlBVRShellSeriesActive=cSystem_GetApplicationTime();
+    }
+    void BunkerVRShellSeriesBegin()
+    {
+        if(mbBVRShellSeries){BunkerVRShellSeriesActivity();return;}
+        mbBVRShellSeries=true;
+        mbBVRShellSeriesRear=mbBunkerVRPumpRear;mbBVRShellSeriesCheck=mbBunkerVRCheckSoundOpen;
+        mbBVRShellSeriesSpent=mbBunkerVRSpentShell;
+        BunkerVRShellSeriesActivity();
+        // User report (2026-11-29, R26KS): "When I bring a shell towards the loading port, it plays a pump sound."
+        // Native weapons/shotgun/reload_start belongs to Henri's reload animations (player_shotgun_reload_start_rarm
+        // and _reload_end_rarm, both at t 0: turning the gun over / back with its slide clatter); VR loading has no
+        // such motion, so the session start no longer plays it. Each shell keeps its own insertion sound.
+        if(mlBVRShotgunFoleyLogs<40)
+        {
+            ++mlBVRShotgunFoleyLogs;
+            LogNewLine("BunkerVR weapon foley: shell loading session started entity="+mBaseObj.GetName()+" (reload_start not played in VR)");
+        }
+    }
+    void BunkerVRShellSeriesUpdate()
+    {
+        if(!mbBVRShellSeries)return;
+        bool rack=mbBunkerVRPumpRear && !mbBVRShellSeriesRear;
+        bool check=mbBunkerVRCheckSoundOpen && !mbBVRShellSeriesCheck;
+        bool shot=mbBunkerVRSpentShell && !mbBVRShellSeriesSpent;
+        mbBVRShellSeriesRear=mbBunkerVRPumpRear;mbBVRShellSeriesCheck=mbBunkerVRCheckSoundOpen;
+        mbBVRShellSeriesSpent=mbBunkerVRSpentShell;
+        if(!BunkerVRControlsThisWeapon() || rack || check || shot){mbBVRShellSeries=false;return;}
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(mbBunkerVRShellAligned || (handler !is null && handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"ShotgunAmmunition")!=0))
+            BunkerVRShellSeriesActivity();
+        else if(cSystem_GetApplicationTime()-mlBVRShellSeriesActive>2000)mbBVRShellSeries=false;
+    }
+
+    bool BunkerVRPhysicalShotgun()
+    {
+        return mBaseObj.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent";
+    }
+    [nosave] uint mlBunkerVRForeEndHand=2;
+    [nosave] uint mlBVRPumpSettleStart=0;   // R88l: restore settle start (ms), 0 = none
+    bool BunkerVRSetShotgunBone(cBoneState@ bone,uint part,const cMatrixf &in pose)
+    {
+        if(bone is null)return false;
+        if(BunkerVRPhysicalShotgun())return cLux_VR_DriveShotgunCarrierBone(
+            cLux_VR_GetEpoch(),mBaseObj.GetID(),part,pose);
+        bone.SetMatrix(pose);return true;
+    }
+    // R37 debug 2a item 1: the part that refused the last detent (9 = pump pose unavailable, 3 = slide).
+    [nosave] uint mlBunkerVRDetentFailPart=99,mlBunkerVRDetentRefusals=0;
+    bool BunkerVRShotgunDetentReached(float position)
+    {
+        if(!BunkerVRPhysicalShotgun())return true;
+        cMatrixf pose=cMatrixf_Identity;
+        uint64 epoch=cLux_VR_GetEpoch();tID owner=mBaseObj.GetID();
+        mlBunkerVRDetentFailPart=9;
+        if(!cLux_VR_ShotgunPumpPose(position,pose))return false;
+        mlBunkerVRDetentFailPart=3;
+        if(!cLux_VR_ShotgunCarrierBoneAtPose(epoch,owner,3,pose))return false;
+        array<uint> parts={4,0,1};
+        for(uint i=0;i<parts.length();++i)
+        {
+            bool valid=mbBunkerVRPumpRear?cLux_VR_ShotgunReturnPose(i,position,pose):
+                cLux_VR_ShotgunReceiverPose(i,position,pose);
+            if(valid && i>0 && mfBunkerVRLoadingFlap164>0.f)
+                pose=cMath_MatrixMul(pose,cMath_MatrixRotateZ(-mfBunkerVRLoadingFlap164));
+            mlBunkerVRDetentFailPart=parts[i];
+            if(!valid || !cLux_VR_ShotgunCarrierBoneAtPose(epoch,owner,parts[i],pose))return false;
+        }
+        mlBunkerVRDetentFailPart=99;
+        return true;
+    }
+
+    void BunkerVRResetPumpAfterNativeCycle()
+    {
+        // Native animated completion already performs its ammo effects. Only
+        // synchronize the mechanical presentation; never run manual detents.
+        mfBunkerVRPumpPosition=0.f;
+        mfBunkerVRPumpTarget=0.f;
+        mbBunkerVRPumpRear=false;
+        mbBunkerVRCheckSoundOpen=false;
+        mlBunkerVRRackTake=0;
+        mfBunkerVRStrokeMax=0.f;
+        mfBunkerVRLoadingFlap164=0.f;
+    }
+
+    void BunkerVRUpdateLoadingFlap164(cMeshEntity@ mesh)
+    {
+        if(mesh is null || !BunkerVRControlsThisWeapon())return;
+        // Publish the CURRENT bone/collider pose before reading its preceding
+        // joined-step contact. Ticket lookup neither acquires nor debits ammo.
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null)return;
+        bool physicalRound=handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"ShotgunAmmunition")!=0;
+        if(physicalRound && !BunkerVRUpdateShotgunRoundContact157(mesh))return;
+        cLuxMap@ map=mBaseObj.GetMap();if(map is null)return;
+        float next=mfBunkerVRLoadingFlap164;
+        if(!cLux_VR_ShotgunLoadingFlap164(cLux_VR_GetEpoch(),map.GetPhysicsWorld(),mBaseObj.GetID(),
+            BunkerVRManualWeaponAllowed(),mfBunkerVRLoadingFlap164,next))return;
+        if(next==mfBunkerVRLoadingFlap164)return;
+        mfBunkerVRLoadingFlap164=next;
+        BunkerVRApplyReceiver(mesh);mesh.GetBoneStateRoot().UpdateMatrix(true);
+        if(physicalRound)BunkerVRUpdateShotgunRoundContact157(mesh);
+    }
+
+    void _Global_BunkerVRCanDrawAmmo()
+    {
+        // R88l (audit finding 8): only while the gun is held by its gun hand (not the fore-end alone): the port
+        // insertion (BunkerVRTryInsertRound, shotgun_round_contact_157) refuses without one, so a fore-end-only
+        // hold gives the bag, not a shell that cannot be loaded.
+        cScript_SetGlobalReturnBool(cLux_VR_GunPhysicalHand(cLux_VR_GetEpoch(),1)<2 &&
+            BunkerVRManualWeaponAllowed() && mbBunkerVRPumpOwned &&
+            mlBunkerVRPumpEpoch==cLux_VR_GetEpoch() && mlMagazineCount>=0 &&
+            mlMagazineCount<glShotgun_MagazineCapacity &&
+            !cLux_VR_ShotgunPumpHeld(cLux_VR_GetEpoch(),mBaseObj.GetID()) &&
+            ItemType_GetCountInInventory("ShotgunAmmunition")>0);   // R88i: no shell in the inventory gives the bag
+    }
+
+    void _Global_BunkerVRReservePumpGrip()
+    {
+        cScript_SetGlobalReturnBool(false);
+        uint holdingSide=cLux_VR_GunPhysicalHand(cLux_VR_GetEpoch(),1);
+        if(holdingSide>1 || !BunkerVRManualWeaponAllowed() || Item_GetHeldType(eItemHandlerHand_Left)!="" ||
+           cLux_VR_HeldGripTicket(cLux_VR_GetEpoch(),1-holdingSide)!=0)return;
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null || handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(),"ShotgunAmmunition")!=0)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();if(mesh is null)return;
+        cBoneState@ pump=mesh.GetBoneStateFromName("j_pump");
+        cNode3D@ parent=pump is null?null:pump.GetParent();if(parent is null)return;
+        bool ready=cLux_VR_PumpContactReady(cLux_VR_GetEpoch(),mBaseObj.GetID(),parent.GetWorldMatrix(),mfBunkerVRPumpPosition);
+        cScript_SetGlobalReturnBool(ready);
+    }
+
+    [nosave] uint mlBunkerVRPumpClearReports=0;
+    bool BunkerVRUpdatePumpContact(cMeshEntity@ mesh)
+    {
+        uint64 epoch=cLux_VR_GetEpoch();tID gun=mBaseObj.GetID();
+        cBoneState@ pump=mesh is null?null:mesh.GetBoneStateFromName("j_pump");
+        cMatrixf bone=cMatrixf_Identity;
+        if(!BunkerVRControlsThisWeapon() || pump is null || !cLux_VR_WeaponSocketFrame(pump.GetWorldMatrix(),bone))
+        {
+            // R24 diagnostic (r24o: a gripped pump lost its contact through this clear).
+            if(cLux_VR_ShotgunPumpHeld(epoch,gun) && mlBunkerVRPumpClearReports<16)
+            {
+                ++mlBunkerVRPumpClearReports;
+                cMatrixf w=pump is null?cMatrixf_Identity:pump.GetWorldMatrix();
+                LogNewLine("BunkerVR pump contact clear: controls="+BunkerVRControlsThisWeapon()+" bone="+(pump !is null)+
+                    " position="+mfBunkerVRPumpPosition+" target="+mfBunkerVRPumpTarget+" scaleX="+cMath_MatrixMul3x3(w,cVector3f(1,0,0)).Length()+
+                    " at="+w.GetTranslation().x+","+w.GetTranslation().y+","+w.GetTranslation().z);
+            }
+            cLux_VR_ClearPumpContact(epoch,gun);return false;
+        }
+        return cLux_VR_UpdatePumpContact(epoch,gun,bone);
+    }
+
+    void _Global_BunkerVRPumpProbe()
+    {
+        if (!cLux_VR_RoundSaveProbe() || mBaseObj.GetName() != "BunkerVR_HipFixture_" + cLux_VR_GetEpoch() + "_1") return;
+        cMeshEntity@ mesh = mBaseObj.GetMeshEntity();
+        cLuxMap@ map = cLux_GetCurrentMap();
+        int savedMagazine = 0; bool savedChamber = false;
+        MapTransfer_LoadState_Shotgun(savedMagazine, savedChamber);
+        bool savedSpent = MapTransfer_LoadState_ShotgunSpent();
+        float savedHammer=MapTransfer_LoadState_ShotgunHammer();
+        float savedPump=0.f;bool savedRear=false,savedCheck=false;
+        MapTransfer_LoadState_ShotgunPump(savedPump,savedRear,savedCheck);
+        bool savedPending = cScript_GetGlobalVarBool("Shotgun_ChamberShell");
+        mlMagazineCount = 2; mbChamberedShell = false; mbBunkerVRSpentShell = true;
+        BunkerVRUpdatePump(mesh);
+        uint soundCount = mlBunkerVRMechanicalSoundProbeCount;
+        // A chamber check and return must retain the spent case and magazine.
+        float checkPosition=cLux_VR_ShotgunCheckProgress();
+        bool checkOK = BunkerVRPumpPosition(mesh, checkPosition) &&
+            mbBunkerVRSpentShell && mlMagazineCount == 2 && mlBunkerVREjected == 0;
+        BunkerVRUpdatePump(mesh);
+        array<tString> linkedNames={"j_pump_chamber","j_chamber_box","j_chamber_shell_guard"};
+        bool linkedOK=true;
+        for(uint part=0;part<linkedNames.length();++part)
+        {
+            cBoneState@ node=mesh.GetBoneStateFromName(linkedNames[part]);
+            cMatrixf expected=cMatrixf_Identity;
+            bool valid=node !is null && cLux_VR_ShotgunLinkedCheckPose(part,expected);
+            float error=100.f;
+            if(valid)
+            {
+                cMatrixf actual=node.GetLocalMatrix();
+                error=(actual.GetTranslation()-expected.GetTranslation()).Length()+
+                    (actual.GetRight()-expected.GetRight()).Length()+
+                    (actual.GetUp()-expected.GetUp()).Length();
+            }
+            linkedOK=valid && error<.001f && linkedOK;
+            LogNewLine("BUNKER_VR_SHOTGUN_LINKED_PART "+part+" error="+error);
+        }
+        LogNewLine("BUNKER_VR_SHOTGUN_LINKED_CHECK "+linkedOK);
+        checkOK=linkedOK && checkOK;
+        // R37 U3 row 15: the check sounds need the stroke to reverse from the check distance.
+        checkOK = BunkerVRPumpPosition(mesh, checkPosition-.06f) && checkOK;
+        checkOK = BunkerVRPumpPosition(mesh, 0.f) && mbBunkerVRSpentShell &&
+            mlMagazineCount == 2 && mlBunkerVREjected == 0 && checkOK;
+        checkOK = BunkerVRPumpPosition(mesh, 0.f) && checkOK;
+        checkOK = mlBunkerVRMechanicalSoundProbeCount == soundCount + 2 &&
+            mbBunkerVRMechanicalSoundProbeOK && checkOK;
+        bool ok = BunkerVRPumpPosition(mesh, .5f) && mbBunkerVRSpentShell;
+        ok = checkOK && ok;
+        _Global_BunkerVRCanHolster(); ok = !cScript_GetGlobalReturnBool() && ok;
+        ok = BunkerVRPumpPosition(mesh, 1.f) && !mbBunkerVRSpentShell && !mbChamberedShell && mlMagazineCount == 2 && ok;
+        tString prefix = "BunkerVR_Eject_" + mBaseObj.GetName() + "_" + cLux_VR_GetEpoch() + "_";
+        cLuxProp@ spent = cast<cLuxProp>(map.GetEntityByName(prefix + mlBunkerVREjected));
+        ok = spent !is null && spent.GetMainBody() !is null && ok;
+        if (spent !is null)
+        {
+            ok = spent.GetMeshEntity() !is null && spent.GetMeshEntity().GetSubMeshEntity(0).GetMaterial() !is null && ok;
+            ok = spent.GetMainBody().GetMass() > 0.f && spent.GetMainBody().GetGravity() &&
+                !spent.GetMainBody().GetCollide() && !spent.GetScriptableIsSaved() &&
+                !spent.GetMainBody().GetScriptableIsSaved() && spent.GetInteractionDisabled() && ok;
+            map.DestroyEntity(spent);
+        }
+        HandleEvent(eGunEvent_ShotgunPumpAction);
+        HandleEvent(eGunEvent_HideReloadBullet);
+        HandleEvent(eGunEvent_ShowEjectedBullet);
+        ok = mlMagazineCount == 2 && !mbChamberedShell && ok;
+        ok = BunkerVRPumpPosition(mesh, 1.f) && mlBunkerVREjected == 1 && ok;
+        ok = BunkerVRPumpPosition(mesh, 0.f) && mbChamberedShell && mlMagazineCount == 1 && ok;
+        ok = BunkerVRPumpPosition(mesh, 0.f) && mlMagazineCount == 1 && ok;
+        ok = BunkerVRPumpPosition(mesh, 1.f) && !mbChamberedShell && mlMagazineCount == 1 && ok;
+        cLuxProp@ live = cast<cLuxProp>(map.GetEntityByName(prefix + mlBunkerVREjected));
+        ok = live !is null && live.GetMainBody() !is null && ok;
+        if (live !is null)
+        {
+            ok = live.GetVarString("Item_Type") == "ShotgunAmmunition" && ok;
+            ok = live.GetMainBody().GetMass() > 0.f && live.GetMainBody().GetGravity() && ok;
+            // Native inventory/callback recovery, not contact-selection proof.
+            iScrItemHandler_Interface@ items = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+            int before = ItemType_GetCountInInventory("ShotgunAmmunition");
+            tString left = Item_GetHeld(eItemHandlerHand_Left), right = Item_GetHeld(eItemHandlerHand_Right);
+            tString recovered = items.PickUpEntity(live.GetName(), false, true, true);
+            // Pickup queued destruction: never dereference live again.
+            @live = null;
+            iScrItem@ item = items.GetItemByID(recovered);
+            bool recoveredOK = item !is null && item.GetTypeID() == "ShotgunAmmunition" &&
+                ItemType_GetCountInInventory("ShotgunAmmunition") == before + 1 &&
+                !mbChamberedShell && !mbBunkerVRSpentShell && mlMagazineCount == 1 &&
+                Item_GetHeld(eItemHandlerHand_Left) == left && Item_GetHeld(eItemHandlerHand_Right) == right;
+            if (item !is null) items.RemoveFromInventory(eInventoryInstance_Player, recovered);
+            recoveredOK = recoveredOK && ItemType_GetCountInInventory("ShotgunAmmunition") == before;
+            LogNewLine("BUNKER_VR_LIVE_SHELL_HANDLER_RECOVERY " + recoveredOK);
+            ok = recoveredOK && ok;
+        }
+        ok = BunkerVRPumpPosition(mesh, 0.f) && mbChamberedShell && mlMagazineCount == 0 && ok;
+        _Global_BunkerVRMechanicalReady(); ok = cScript_GetGlobalReturnBool() && ok;
+        _Global_BunkerVRCanHolster(); ok = cScript_GetGlobalReturnBool() && ok;
+        MapTransfer_SaveState_Shotgun(savedMagazine, savedChamber);
+        MapTransfer_SaveState_ShotgunSpent(savedSpent);
+        MapTransfer_SaveState_ShotgunHammer(savedHammer);
+        MapTransfer_SaveState_ShotgunPump(savedPump,savedRear,savedCheck);
+        cScript_SetGlobalVarBool("Shotgun_ChamberShell", savedPending);
+        cScript_SetGlobalReturnBool(ok);
+    }
+
+    bool BunkerVRShotgunClosed()
+    {
+        if(mfBunkerVRPumpPosition>.04f || mbBunkerVRPumpRear)return false;
+        if(!BunkerVRPhysicalShotgun())return true;
+        float observed=0.f;
+        // The last accepted ammunition detent is not evidence that the real
+        // mechanism is still closed. Read the bodies again at the use gate.
+        return cLux_VR_ReadShotgunPumpPosition(cLux_VR_GetEpoch(),mBaseObj.GetID(),observed) &&
+            observed<=.04f && BunkerVRShotgunDetentReached(observed);
+    }
+    void _Global_BunkerVRMechanicalReady()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRControlsThisWeapon() && mbBunkerVRPumpOwned &&
+            mlBunkerVRPumpEpoch == cLux_VR_GetEpoch() && BunkerVRShotgunClosed());
+    }
+    // The front-stop commit of a racked pump: one shell from the magazine into
+    // an empty chamber. Shared by the hand closing the pump and the holster.
+    bool BunkerVRCommitPumpClose()
+    {
+        bool fed=mlMagazineCount > 0 && !mbChamberedShell && !mbBunkerVRSpentShell;
+        if (fed)
+        {
+            --mlMagazineCount;
+            mbChamberedShell = true;
+        }
+        mbBunkerVRPumpRear = false;
+        return fed;
+    }
+    // R18 (user 2026-11-12: "Close it, then holster"): the holster accepts the
+    // shotgun with the pump anywhere. The stroke is finished forward as the
+    // hand closing it would: a racked pump commits its front stop (above); a
+    // partly pulled one just returns. The stored gun then has a closed pump;
+    // the physical bodies are released with the gun. Nothing fires or ejects.
+    bool BunkerVRCloseForHolster()
+    {
+        if(!mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch!=cLux_VR_GetEpoch())return true;
+        if(mbBunkerVRPumpRear){BunkerVRCommitPumpClose();BunkerVRShotgunRackSound(false);}
+        if(mbBunkerVRCheckSoundOpen){mbBunkerVRCheckSoundOpen=false;BunkerVRMechanicalSound("weapons/shotgun/ammo_check_end");}
+        mfBunkerVRPumpPosition=0.f;mfBunkerVRPumpTarget=0.f;mfBunkerVRLoadingFlap164=0.f;mfBunkerVRStrokeMax=0.f;
+        Save();
+        UpdateBulletVisibility();
+        SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, mbBunkerVRSpentShell && !mbChamberedShell);
+        BunkerVRFeedVisibility();
+        return true;
+    }
+    void _Global_BunkerVRCloseForHolster()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRCloseForHolster());
+    }
+    // R88l (audit finding 7): a menu pause (or a session loss routed as a pause) is not a holster. Natively the
+    // pause leaves the weapon untouched, so the slide keeps its stroke: no front-stop commit, no rack/check
+    // sounds. The mechanical state (position, rear, check-open) is saved into the item and the restored carrier
+    // drives its slide back to it (BunkerVRUpdatePump restore settle) before any detent is read.
+    bool BunkerVRPauseForHolster()
+    {
+        if(!mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch!=cLux_VR_GetEpoch())return true;
+        mfBunkerVRPumpTarget=mfBunkerVRPumpPosition;mfBunkerVRLoadingFlap164=0.f;
+        Save();
+        return true;
+    }
+    void _Global_BunkerVRPauseForHolster()
+    {
+        cScript_SetGlobalReturnBool(BunkerVRPauseForHolster());
+    }
+    // Private test hook (inert outside private test sessions): the R18 holster
+    // history leaves the pump as a completed rear stroke does (racked back),
+    // without driving the physical slide. Diagnostic state injection only.
+    void _Global_BunkerVRTestPumpRear()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!(cLux_VR_RoundSaveProbe() || cLux_VR_PhysicalSourceSessionActive()) ||
+           !mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch!=cLux_VR_GetEpoch())return;
+        mbBunkerVRPumpRear=true;mfBunkerVRPumpPosition=1.f;
+        Save();   // persisted as a real rear stroke is, so the close is observable
+        cScript_SetGlobalReturnBool(true);
+    }
+    // Private test hook (inert outside private test sessions): R19 left-
+    // shoulder draw histories set the magazine count (arg 0) on the held gun,
+    // full or one short. Diagnostic state injection only.
+    void _Global_BunkerVRTestMagazine()
+    {
+        cScript_SetGlobalReturnBool(false);
+        int want=cScript_GetGlobalArgInt(0);
+        if(!(cLux_VR_RoundSaveProbe() || cLux_VR_PhysicalSourceSessionActive()) ||
+           !mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch!=cLux_VR_GetEpoch() ||
+           want<0 || want>glShotgun_MagazineCapacity)return;
+        mlMagazineCount=want;
+        Save();
+        cScript_SetGlobalReturnBool(true);
+    }
+    // R37 debug 2a item 7 (test sessions only): a live shell in the chamber (documented state
+    // injection standing in for a rack, so a history can fire several shots from one grip).
+    void _Global_BunkerVRTestChamber()
+    {
+        cScript_SetGlobalReturnBool(false);
+        if(!(cLux_VR_RoundSaveProbe() || cLux_VR_PhysicalSourceSessionActive()) ||
+           !mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch!=cLux_VR_GetEpoch() || mbBunkerVRPumpRear)return;
+        mbChamberedShell=true;mbBunkerVRSpentShell=false;mfBunkerVRHammerCocking=1.f;
+        Save();
+        UpdateBulletVisibility();
+        SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, false);
+        cScript_SetGlobalReturnBool(true);
+    }
+    void _Global_BunkerVRCanHolster()
+    {
+        if(BunkerVRPhysicalShotgun())
+        {
+            cScript_SetGlobalReturnBool(mbBunkerVRPumpOwned &&
+                mlBunkerVRPumpEpoch==cLux_VR_GetEpoch() && BunkerVRShotgunClosed());
+            return;
+        }
+        cScript_SetGlobalReturnBool(!mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch != cLux_VR_GetEpoch() ||
+            BunkerVRShotgunClosed());
+    }
+
+    bool BunkerVREjectShell(cMeshEntity@ mesh)
+    {
+        if(!BunkerVRManualWeaponAllowed())return false;
+        if (!mbChamberedShell && !mbBunkerVRSpentShell) return true;
+        cBoneState@ shell = mesh.GetBoneStateFromName("j_shell_eject");
+        cMatrixf socket = cMatrixf_Identity, local = cMatrixf_Identity;
+        cVector3f kick = cVector3f(0.f);
+        if (shell is null || !cLux_VR_ShotgunEjectPose(1.f, local, kick)) return false;
+        shell.SetMatrix(local); mesh.GetBoneStateRoot().UpdateMatrix(true);
+        if (!cLux_VR_WeaponSocketFrame(shell.GetWorldMatrix(), socket)) return false;
+        tString name = "BunkerVR_Eject_" + mBaseObj.GetName() + "_" + cLux_VR_GetEpoch() + "_" + (++mlBunkerVREjected);
+        uint64 epoch=cLux_VR_GetEpoch(),token=0,permit=0;tID actorID=tID_Invalid,bodyID=tID_Invalid;
+        bool live=mbChamberedShell,spent=mbBunkerVRSpentShell;
+        if(!BunkerVR_PrepareEjectRound(name,1,!live,mBaseObj.GetID(),mBaseObj.GetMatrix(),socket,kick,
+            token,permit,actorID,bodyID))
+        {BunkerVR_CancelEjectRound(epoch,token,actorID);return false;}
+        if(!BunkerVRManualWeaponAllowed())
+        {BunkerVR_CancelEjectRound(epoch,token,actorID);return false;}
+        mbChamberedShell = false;
+        mbBunkerVRSpentShell = false;
+        if(!BunkerVR_FinishEjectRound(epoch,token,permit,mBaseObj.GetID(),actorID,bodyID,!live))
+        {
+            mbChamberedShell=live;mbBunkerVRSpentShell=spent;
+            BunkerVR_CancelEjectRound(epoch,token,actorID);return false;
+        }
+        return true;
+    }
+
+    bool BunkerVRPumpPosition(cMeshEntity@ mesh, float position)
+    {
+        if (!BunkerVRManualWeaponAllowed() || !(position >= 0.f && position <= 1.f))
+        {
+            if(position>=.96f && !mbBunkerVRPumpRear && mlBunkerVRDetentRefusals<24)
+            {++mlBunkerVRDetentRefusals;LogNewLine("BunkerVR shotgun detent refused: position="+position+" manualAllowed=false foreEndHand="+mlBunkerVRForeEndHand);}
+            return false;
+        }
+        uint holdingSide=cLux_VR_GunPhysicalHand(cLux_VR_GetEpoch(),1);
+        if(holdingSide>1 && mlBunkerVRForeEndHand>1)
+        {
+            if(position>=.96f && !mbBunkerVRPumpRear && mlBunkerVRDetentRefusals<24)
+            {++mlBunkerVRDetentRefusals;LogNewLine("BunkerVR shotgun detent refused: position="+position+" noHoldingHand");}
+            return false;
+        }
+        uint pumpHand=mlBunkerVRForeEndHand<2?mlBunkerVRForeEndHand:1-holdingSide;
+        bool detentAccepted=true;
+        if(BunkerVRPhysicalShotgun())
+        {
+            float observed=0.f;
+            if(!cLux_VR_ReadShotgunPumpPosition(cLux_VR_GetEpoch(),mBaseObj.GetID(),observed) ||
+               cMath_Abs(observed-position)>.0001f)return false;
+            // An input target alone cannot eject or chamber a shell. Require
+            // the pump AND linked receiver bodies to reach the native detent.
+            if((!mbBunkerVRPumpRear && position>=.96f) || (mbBunkerVRPumpRear && position<=.04f))
+            {
+                detentAccepted=BunkerVRShotgunDetentReached(position);
+                // R37 debug 2a item 1: a refused detent names the part that was off its pose (bounded).
+                if(!detentAccepted && mlBunkerVRDetentRefusals<24)
+                {++mlBunkerVRDetentRefusals;LogNewLine("BunkerVR shotgun detent refused: position="+position+" rear="+mbBunkerVRPumpRear+
+                    " part="+mlBunkerVRDetentFailPart+" foreEndHand="+mlBunkerVRForeEndHand);}
+            }
+        }
+        float previousPosition=mfBunkerVRPumpPosition;
+        bool previousRear=mbBunkerVRPumpRear,previousCheck=mbBunkerVRCheckSoundOpen;
+        float previousHammer=mfBunkerVRHammerCocking;
+        // A blocked linked part or failed ejection must not suppress the
+        // measured position below. Only ammunition commitment is withheld.
+        if(!mbBunkerVRPumpRear && position>=.96f && detentAccepted)
+        {
+            detentAccepted=BunkerVREjectShell(mesh);
+            // The legacy route has no independent moving body to record.
+            if(!detentAccepted && !BunkerVRPhysicalShotgun())return false;
+        }
+        if (!mbBunkerVRPumpRear && position >= .96f && detentAccepted)
+        {
+            // R35: bounded detent record (user: "when I pump it even when it's empty, it ejects the shell").
+            if(mlBunkerVRDetentReports<64){++mlBunkerVRDetentReports;LogNewLine("BunkerVR shotgun detent: rear magazine="+mlMagazineCount+" chambered="+mbChamberedShell+" spent="+mbBunkerVRSpentShell+" ejected="+mlBunkerVREjected);}
+            mbBunkerVRPumpRear = true;
+            cScript_SetGlobalVarBool("Shotgun_ChamberShell", false);
+            mbBunkerVRCheckSoundOpen=false;
+            BunkerVRShotgunRackSound(true);
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), pumpHand, 2);
+        }
+        else if (mbBunkerVRPumpRear && position <= .04f && detentAccepted)
+        {
+            if(BunkerVRCommitPumpClose() && BunkerVRPhysicalShotgun() &&
+               cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Custom_UsingShotgun_Aim)
+            {
+                cScript_SetGlobalArgID(0,mBaseObj.GetID());
+                cScript_RunGlobalFunc("State_UsingShotgun_Aim","","_Global_BunkerVRShotgunFed");
+            }
+            BunkerVRShotgunRackSound(false);
+            if(mlBunkerVRDetentReports<64){++mlBunkerVRDetentReports;LogNewLine("BunkerVR shotgun detent: front magazine="+mlMagazineCount+" chambered="+mbChamberedShell+" spent="+mbBunkerVRSpentShell);}
+            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(), pumpHand, 3);
+        }
+        // R37 U3 row 15 (user on 1421: a full rack played the chamber-check and pump sounds
+        // together; natively a rack plays only reload_rack, player_bunker.ent:1434, and the
+        // check sounds belong to the check animations, :1427/:1461). Decision 2026-11-16: the
+        // check sounds play only for a stroke that reaches the native check distance
+        // (cLux_VR_ShotgunCheckProgress, the check pump pose against the rear) and reverses
+        // without reaching the rear detent: ammo_check_start once the slide comes back by the
+        // reversal margin, ammo_check_end on its return to the front. A full rack plays only
+        // reload_rack (above); a stroke short of the check distance plays none. Accepted
+        // physical positions only, never timed animation events; the margins keep stationary
+        // controller noise from replaying cues.
+        if(position<=.04f)
+        {
+            if(mbBunkerVRCheckSoundOpen)
+            {
+                mbBunkerVRCheckSoundOpen = false;
+                BunkerVRMechanicalSound("weapons/shotgun/ammo_check_end");
+            }
+            mfBunkerVRStrokeMax=0.f;
+        }
+        else
+        {
+            if(position>mfBunkerVRStrokeMax)mfBunkerVRStrokeMax=position;
+            float checkAt=cLux_VR_ShotgunCheckProgress();
+            if(!mbBunkerVRCheckSoundOpen && !mbBunkerVRPumpRear && checkAt>.04f && mfBunkerVRStrokeMax>=checkAt &&
+               mfBunkerVRStrokeMax<.96f && position<=mfBunkerVRStrokeMax-.05f)
+            {
+                mbBunkerVRCheckSoundOpen = true;
+                BunkerVRMechanicalSound("weapons/shotgun/ammo_check_start");
+            }
+        }
+        mfBunkerVRPumpPosition = position;
+        float hammerTravel=cLux_VR_ShotgunHammerTravel();
+        float cocking=hammerTravel>0.f?cMath_Min(1.f,position/hammerTravel):mfBunkerVRHammerCocking;
+        if(cocking>mfBunkerVRHammerCocking)
+        {
+            mfBunkerVRHammerCocking=cocking;
+        }
+        // Publish the complete accepted stroke state together. Saving at the
+        // detent before assigning position would persist the preceding pose.
+        if(previousPosition!=mfBunkerVRPumpPosition || previousRear!=mbBunkerVRPumpRear ||
+           previousCheck!=mbBunkerVRCheckSoundOpen || previousHammer!=mfBunkerVRHammerCocking)Save();
+        UpdateBulletVisibility();
+        SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, mbBunkerVRSpentShell && !mbChamberedShell);
+        BunkerVRFeedVisibility();
+        return detentAccepted;
+    }
+
+    bool BunkerVRHasFeedShell()
+    {
+        return mbBunkerVRPumpOwned && mlBunkerVRPumpEpoch==cLux_VR_GetEpoch() &&
+            mbBunkerVRPumpRear && mlMagazineCount>0 && !mbChamberedShell && !mbBunkerVRSpentShell;
+    }
+    void BunkerVRFeedVisibility()
+    {
+        bool feeding=BunkerVRHasFeedShell();
+        SetSubmeshVisible(gsShotgun_ReloadShell,feeding);
+        // The feeding representation is still one of the native magazine
+        // rounds until the forward detent commits chambering exactly once.
+        SetSubmeshVisible(gsShotgun_MagazineShell,mlMagazineCount>(feeding?1:0));
+    }
+
+    void BunkerVRApplyReceiver(cMeshEntity@ mesh)
+    {
+        float requested=BunkerVRPhysicalShotgun()?mfBunkerVRPumpTarget:mfBunkerVRPumpPosition;
+        cBoneState@ hammer=mesh.GetBoneStateFromName("j_hammer");
+        cMatrixf hammerPose=cMatrixf_Identity;
+        if(hammer !is null && cLux_VR_ShotgunHammerPose(mfBunkerVRHammerCocking,hammerPose))
+            BunkerVRSetShotgunBone(hammer,2,hammerPose);
+        array<tString> names={"j_pump_chamber","j_chamber_box","j_chamber_shell_guard"};
+        array<uint> physicalParts={4,0,1};
+        for(uint part=0;part<names.length();++part)
+        {
+            cBoneState@ linked=mesh.GetBoneStateFromName(names[part]);
+            cMatrixf pose=cMatrixf_Identity;
+            bool valid=mbBunkerVRPumpRear ? cLux_VR_ShotgunReturnPose(part,requested,pose) :
+                cLux_VR_ShotgunReceiverPose(part,requested,pose);
+            // The small loading stroke uses the existing carrier/guard local
+            // Z hinges, in addition to their original physical pump poses.
+            if(valid && part>0 && mfBunkerVRLoadingFlap164>0.f)
+                pose=cMath_MatrixMul(pose,cMath_MatrixRotateZ(-mfBunkerVRLoadingFlap164));
+            if(linked !is null && valid)
+                BunkerVRSetShotgunBone(linked,physicalParts[part],pose);
+        }
+        cBoneState@ feeding=mesh.GetBoneStateFromName("j_shell_reload");
+        cMatrixf feedPose=cMatrixf_Identity;
+        if(BunkerVRHasFeedShell() && feeding !is null &&
+           cLux_VR_ShotgunReturnPose(3,mfBunkerVRPumpPosition,feedPose))feeding.SetMatrix(feedPose);
+    }
+    void BunkerVRShotgunHints(cMeshEntity@ mesh,float dt,bool racked,bool loaded)
+    {
+        if(dt<=0.f || mesh is null || !BunkerVRManualWeaponAllowed())return;
+        uint64 epoch=cLux_VR_GetEpoch();
+        uint side=cLux_VR_GunPhysicalHand(epoch,1);
+        if(side>=2)side=mlBunkerVRForeEndHand;
+        if(side>=2)return;
+        iScrItemHandler_Interface@ handler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if(handler is null)return;
+        tID target=mesh.GetID();
+        bool held=cLux_VR_ShotgunPumpHeld(epoch,mBaseObj.GetID()) || mlBunkerVRForeEndHand<2;
+        // A deliberate stop around the inspection detent is distinct from
+        // passing through it on either half of a full stroke.
+        float check=cLux_VR_ShotgunCheckProgress();
+        bool checking=held && !mbBunkerVRPumpRear && mfBunkerVRStrokeMax<.80f;
+        bool atCheck=checking && mfBunkerVRPumpPosition>=check && mfBunkerVRPumpPosition<=.70f;
+        // The dwell recognises a deliberate stop. Once visible, keep the
+        // counter through small tracking changes until the hand leaves the detent.
+        bool keeping=mbBVRInspectShown && checking &&
+            mfBunkerVRPumpPosition>=check-.05f && mfBunkerVRPumpPosition<=.75f;
+        if(!atCheck || cMath_Abs(mfBunkerVRPumpPosition-mfBVRInspectOrigin)>.015f)
+        {
+            mfBVRInspectOrigin=atCheck?mfBunkerVRPumpPosition:-1.f;
+            mfBVRInspectTime=0.f;
+        }
+        else mfBVRInspectTime+=dt;
+        bool inspect=keeping || (atCheck && mfBVRInspectTime>=.18f);
+        if(inspect || mbBVRInspectShown)
+            cLux_VR_AmmoInspection(epoch,side,target,true,inspect?mlMagazineCount+(mbChamberedShell?1:0):-1,
+                inspect?ItemType_GetCountInInventory("ShotgunAmmunition"):0);
+        mbBVRInspectShown=inspect;
+        handler.BunkerVRHintOffer(dt,epoch,side,"shotgun_rack",target,"j_pump",cVector3f_Zero,
+            mlMagazineCount>0 && !mbChamberedShell,held,racked);
+        // R88l (finding 8): the load hint only where loading is accepted (a gun hand holds it).
+        bool load=cLux_VR_GunPhysicalHand(epoch,1)<2 && mlMagazineCount>=0 && mlMagazineCount<glShotgun_MagazineCapacity &&
+            ItemType_GetCountInInventory("ShotgunAmmunition")>0;
+        if(!load && !loaded)return;
+        cBoneState@ root=mesh.GetBoneStateFromName("j_trench_shotgun");
+        cBoneState@ shell=mesh.GetBoneStateFromName("j_shell_reload");
+        cNode3D@ parent=shell is null?null:shell.GetParent();
+        cMatrixf base=cMatrixf_Identity,local=cMatrixf_Identity,mouth=cMatrixf_Identity;
+        // Use the same port frame as the native insertion observer. Resolve
+        // its point in the drawn receiver's bone frame for stereo.
+        if(root is null || parent is null || !cLux_VR_WeaponSocketFrame(root.GetWorldMatrix(),base) ||
+           !cLux_VR_ShotgunLoadingPose(local) || !cLux_VR_WeaponSocketFrame(cMath_MatrixMul(parent.GetWorldMatrix(),local),mouth))return;
+        cVector3f point=cMath_MatrixMul(cMath_MatrixInverse(base),mouth.GetTranslation());
+        handler.BunkerVRHintOffer(dt,epoch,side,"shotgun_load",target,"j_trench_shotgun",point,load,false,loaded);
+    }
+    void BunkerVRUpdatePump(cMeshEntity@ mesh)
+    {
+        if (mesh is null) return;
+        if (!BunkerVRControlsThisWeapon())
+        {
+            if(mlBunkerVRForeEndHand<2)cLux_VR_ShotgunForeEndMode(cLux_VR_GetEpoch(),mBaseObj.GetID(),false);
+            mlBunkerVRForeEndHand=2;
+            if(cLux_VR_ShotgunPumpHeld(cLux_VR_GetEpoch(),mBaseObj.GetID()) && mlBunkerVRPumpClearReports<16)
+            {++mlBunkerVRPumpClearReports;LogNewLine("BunkerVR pump contact clear: controls=false right="+Item_GetHeldType(eItemHandlerHand_Right)+
+                " entity="+Item_GetHeldEntity(eItemHandlerHand_Right)+" self="+mBaseObj.GetName());}
+            cLux_VR_ClearPumpContact(cLux_VR_GetEpoch(),mBaseObj.GetID());
+            mbBunkerVRPumpOwned = false; mlBunkerVRPumpEpoch = 0;
+            mfBunkerVRLoadingFlap164 = 0.f;
+            return;
+        }
+        uint64 epoch = cLux_VR_GetEpoch();
+        if (!mbBunkerVRPumpOwned || mlBunkerVRPumpEpoch != epoch)
+        {
+            mbBunkerVRPumpOwned = true; mlBunkerVRPumpEpoch = epoch;
+            mfBunkerVRLoadingFlap164 = 0.f;
+            mfBunkerVRPumpTarget=mfBunkerVRPumpPosition;
+            // R88l (finding 7): a carrier built with a saved open stroke (pause restore, save/load) spawns its slide
+            // at the bind pose (front); the slide is motor-driven to the saved position (part 3 is never placed at
+            // once, weapon_carrier_assembly.inc). Until it arrives, its observed front position is not a stroke:
+            // reading it would commit the front stop (chamber a shell, rack_front) right after the restore.
+            mlBVRPumpSettleStart=0;
+            if(BunkerVRPhysicalShotgun() && (mbBunkerVRPumpRear || mfBunkerVRPumpPosition>.04f))
+                mlBVRPumpSettleStart=cSystem_GetApplicationTime();
+        }
+        cBoneState@ pump = mesh.GetBoneStateFromName("j_pump");
+        cNode3D@ parent = pump is null ? null : pump.GetParent();
+        if (pump is null || parent is null) return;
+        cMatrixf pose = cMatrixf_Identity;
+        bool physical=BunkerVRPhysicalShotgun();
+        mlBunkerVRForeEndHand=physical?cLux_VR_ShotgunForeEndMode(epoch,mBaseObj.GetID(),BunkerVRManualWeaponAllowed()):2;
+        if (!cLux_VR_ShotgunPumpPose(physical?mfBunkerVRPumpTarget:mfBunkerVRPumpPosition, pose)) return;
+        if(!BunkerVRSetShotgunBone(pump,3,pose))return;
+        if(physical)
+        {
+            float observed=mfBunkerVRPumpPosition;
+            bool read=cLux_VR_ReadShotgunPumpPosition(epoch,mBaseObj.GetID(),observed);
+            // R88l (finding 7): restore settle, bounded to 0.6 s real time (rate neutral); then as before.
+            if(mlBVRPumpSettleStart!=0 && ((read && cMath_Abs(observed-mfBunkerVRPumpTarget)<=.03f) ||
+               cSystem_GetApplicationTime()-mlBVRPumpSettleStart>600))mlBVRPumpSettleStart=0;
+            if(read && mlBVRPumpSettleStart==0){
+                // R37 debug 2a item 1: in the one-hand fore-end hold the receiver follows the slide
+                // BEFORE the detent check (the native side places the parts at once there), so a
+                // flick that sits at the rear for a single update still racks.
+                if(mlBunkerVRForeEndHand<2){mfBunkerVRPumpTarget=observed;BunkerVRApplyReceiver(mesh);}
+                BunkerVRPumpPosition(mesh,observed);
+            }
+        }
+        cBoneState@ shell = mesh.GetBoneStateFromName("j_shell_eject");
+        cVector3f kick = cVector3f(0.f);
+        if (shell !is null && cLux_VR_ShotgunEjectPose(mfBunkerVRPumpPosition, pose, kick)) shell.SetMatrix(pose);
+        BunkerVRApplyReceiver(mesh);
+        UpdateBulletVisibility();
+        SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, mbBunkerVRSpentShell && !mbChamberedShell);
+        BunkerVRFeedVisibility();
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        if(mlBunkerVRForeEndHand<2)return;
+        if(!BunkerVRUpdatePumpContact(mesh))return;
+        if (!cLux_VR_InteractionEnabled()) return;
+        uint holdingSide=cLux_VR_GunPhysicalHand(epoch,1);
+        if(holdingSide>1)return;
+        uint operatingSide=1-holdingSide;
+        bool eligible = BunkerVRManualWeaponAllowed() && Item_GetHeldType(eItemHandlerHand_Left) == "" && cLux_VR_HeldGripTicket(epoch, operatingSide) == 0;
+        iScrItemHandler_Interface@ handler = cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+        if (handler is null || handler.BunkerVRHeldRoundTicket(mBaseObj.GetID(), "ShotgunAmmunition") != 0) eligible = false;
+        if(eligible && !cLux_VR_ShotgunPumpHeld(epoch,mBaseObj.GetID()))
+        {
+            iScrMapTransferHandler_Interface@ transfer=cast<iScrMapTransferHandler_Interface>(
+                cLux_GetUserModuleFromID(eModuleType_MapTransferHandler));
+            if(transfer is null || transfer.BunkerVROrdinaryGripReady(epoch,operatingSide))eligible=false;
+        }
+        float next = mfBunkerVRPumpPosition;
+        if (cLux_VR_ShotgunPumpSample(epoch, mBaseObj.GetID(), eligible, mBaseObj.GetMatrix(), parent.GetWorldMatrix(), mfBunkerVRPumpPosition, next))
+        {
+            cLux_VR_SetHandTool(epoch, operatingSide, 5);
+            if(physical)mfBunkerVRPumpTarget=next;
+            if(!physical)BunkerVRPumpPosition(mesh, next);
+        }
+        if (cLux_VR_ShotgunPumpPose(physical?mfBunkerVRPumpTarget:mfBunkerVRPumpPosition, pose))
+            BunkerVRSetShotgunBone(pump,3,pose);
+        BunkerVRApplyReceiver(mesh);
+        if (shell !is null && cLux_VR_ShotgunEjectPose(mfBunkerVRPumpPosition, pose, kick)) shell.SetMatrix(pose);
+        mesh.GetBoneStateRoot().UpdateMatrix(true);
+        BunkerVRUpdatePumpContact(mesh);
+    }
+    void BunkerVRUpdateAuxParts(cMeshEntity@ mesh)
+    {
+        if(mesh is null || !mbBunkerVRCarrierActivated ||
+           mBaseObj.GetFileName()!="entities/bunker_vr/weapons/shotgun_physical.ent")return;
+        array<tString> names={"shotgun_aim_idle","shotgun_aim_idle_tr_idle_one_handed","shotgun_aim_idle_tr_idle_two_handed","shotgun_check_ammo_close","shotgun_check_ammo_idle","shotgun_check_ammo_pump_tr_aim_idle","shotgun_check_ammo_pump_tr_idle_two_handed","shotgun_check_ammo_start","shotgun_check_ammo_tr_idle_one_handed","shotgun_equip_one_handed","shotgun_equip_two_handed","shotgun_fire_empty","shotgun_fire_shell_01","shotgun_fire_shell_02","shotgun_fire_shell_03","shotgun_idle_one_handed","shotgun_idle_one_handed_tr_aim_idle","shotgun_idle_one_handed_tr_reload","shotgun_idle_two_handed","shotgun_idle_two_handed_arm","shotgun_idle_two_handed_tr_aim_idle","shotgun_idle_two_handed_tr_reload","shotgun_reload","shotgun_unequip_one_handed","shotgun_unequip_two_handed","shotgun_idle_one_handed_tr_check_ammo","shotgun_reload_end","shotgun_reload_end_pump_tr_check_ammo","shotgun_reload_start"};
+        uint64 epoch=cLux_VR_GetEpoch();
+        uint64 token=cLux_VR_BeginShotgunAux(epoch,mBaseObj.GetID(),
+            mbBunkerVRCarrierAnimationNormalize,mbBunkerVRCarrierLayerNormalize);
+        if(token==0)return;
+        // Preserve native animation enumeration order for quaternion sums.
+        for(int i=0;i<mesh.GetAnimationStateNum();++i)
+        {
+            cAnimationState@ state=mesh.GetAnimationState(i);
+            if(state is null)return;
+            if(!state.IsActive() || state.GetWeight()<=0.f)continue;
+            int clip=-1;
+            for(uint j=0;j<names.length();++j)if(state.GetName()==names[j]){clip=int(j);break;}
+            if(clip<0 || !cLux_VR_AddShotgunAux(epoch,mBaseObj.GetID(),token,uint(clip),
+                state.GetTimePosition(),state.GetWeight(),state.IsLooping()))return;
+        }
+        cLux_VR_CommitShotgunAux(epoch,mBaseObj.GetID(),token);
+    }
+
+    void BunkerVRUpdateTrigger(cMeshEntity@ mesh, bool updateRoot=true)
+    {
+        if(mesh is null || !BunkerVRControlsThisWeapon())return;
+        cMatrixf pose=cMatrixf_Identity;
+        if(!cLux_VR_WeaponTriggerPose(cLux_VR_GetEpoch(),1,pose))return;
+        cBoneState@ trigger=mesh.GetBoneStateFromName("j_trigger");
+        if(trigger is null)return;
+        // The callback runs after native animation. Keep the native node
+        // active/pre-transform properties; simply stop overriding on exit.
+        if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/revolver_physical.ent")
+        {
+            if(!cLux_VR_DriveRevolverCarrierBone(cLux_VR_GetEpoch(),mBaseObj.GetID(),4,pose))return;
+        }
+        else if(mBaseObj.GetFileName()=="entities/bunker_vr/weapons/shotgun_physical.ent")
+        {
+            if(!cLux_VR_DriveShotgunCarrierBone(cLux_VR_GetEpoch(),mBaseObj.GetID(),8,pose))return;
+        }
+        else trigger.SetMatrix(pose);
+        if(updateRoot)mesh.GetBoneStateRoot().UpdateMatrix(true);
+    }
+
+    void OnPostUpdate(float timeStep) override
+    {
+        cScrPropWeapon_Base::OnPostUpdate(timeStep);
+        if(BunkerVRControlsThisWeapon())BunkerVRUpdateTrigger(mBaseObj.GetMeshEntity(),false);
+    }
+
+#endif
+#if BUNKER_VR
+
+    void _Global_BunkerVRReloadProbe()
+    {
+        if (!cLux_VR_WeaponStateProbe() || mBaseObj.GetName() !=
+            "BunkerVR_ReloadProbe_1_" + cLux_VR_GetEpoch()) return;
+        bool ok = true;
+        mlMagazineCount = 0;
+        mbChamberedShell = false;
+        for (int shell=1; shell<=glShotgun_MagazineCapacity; ++shell)
+        {
+            HandleEvent(eGunEvent_HideReloadBullet);
+            ok = ok && mlMagazineCount == shell && ItemType_GetCountInInventory("ShotgunAmmunition") == 7-shell;
+        }
+        HandleEvent(eGunEvent_HideReloadBullet);
+        ok = ok && mlMagazineCount == glShotgun_MagazineCapacity &&
+            ItemType_GetCountInInventory("ShotgunAmmunition") == 7-glShotgun_MagazineCapacity;
+        int remaining = ItemType_GetCountInInventory("ShotgunAmmunition");
+        mlMagazineCount = 0;
+        for (int shell=1; shell<=remaining; ++shell) HandleEvent(eGunEvent_HideReloadBullet);
+        ok = ok && mlMagazineCount == remaining && ItemType_GetCountInInventory("ShotgunAmmunition") == 0;
+        HandleEvent(eGunEvent_HideReloadBullet);
+        ok = ok && mlMagazineCount == remaining && ItemType_GetCountInInventory("ShotgunAmmunition") == 0;
+        cScript_SetGlobalReturnBool(ok);
+    }
+
+#endif
+#if BUNKER_VR
+    bool mbBunkerVRSpentShell = false;
+    float mfBunkerVRHammerCocking = 1.f;
+    // Explicit diagnostic only. Called synchronously on a new inactive,
+    // unsaved prop which is destroyed before the next world update.
+    void _Global_BunkerVRStateProbe()
+    {
+        if (!cLux_VR_WeaponStateProbe() ||
+            mBaseObj.GetName() != "BunkerVR_WeaponStateProbe_" + cLux_VR_GetEpoch()) return;
+        cLux_VR_ReportWeaponStateProbe(59, !mbBunkerVRSpentShell && !mbChamberedShell && mlMagazineCount == 0);
+        int savedMagazine = 0;
+        bool savedLive = false;
+        MapTransfer_LoadState_Shotgun(savedMagazine, savedLive);
+        bool savedSpent = MapTransfer_LoadState_ShotgunSpent();
+        float savedHammer = MapTransfer_LoadState_ShotgunHammer();
+        float savedPump=0.f;bool savedRear=false,savedCheck=false;
+        MapTransfer_LoadState_ShotgunPump(savedPump,savedRear,savedCheck);
+        bool savedPending = cScript_GetGlobalVarBool("Shotgun_ChamberShell");
+        cScript_SetGlobalVarBool("Shotgun_ChamberShell", false);
+        uint test = 0;
+        for (int magazine=0; magazine<=glShotgun_MagazineCapacity; ++magazine)
+        {
+            mlMagazineCount = magazine;
+            mbChamberedShell = true;
+            mbBunkerVRSpentShell = false;
+            mfBunkerVRPumpPosition=.5f;
+            mbBunkerVRPumpRear=false;
+            mbBunkerVRCheckSoundOpen=true;
+            HandleEvent(eGunEvent_FireStart);
+            cLux_VR_ReportWeaponStateProbe(test++, !mbChamberedShell && mbBunkerVRSpentShell && mlMagazineCount == magazine);
+
+            Save();
+            mlMagazineCount = -1;
+            mbBunkerVRSpentShell = false;
+            BunkerVRResetPumpAfterNativeCycle();
+            Load();
+            cLux_VR_ReportWeaponStateProbe(test++, !mbChamberedShell && mbBunkerVRSpentShell && mlMagazineCount == magazine &&
+                mfBunkerVRPumpPosition==.5f && !mbBunkerVRPumpRear && mbBunkerVRCheckSoundOpen);
+
+            // Exercise the real held/world prop copy receiver, including the
+            // additional scalar argument, without spawning an inventory item.
+            cScript_SetGlobalArgInt(0, magazine);
+            cScript_SetGlobalArgBool(1, false);
+            cScript_SetGlobalArgBool(2, true);
+            cScript_SetGlobalArgFloat(3,1.f);
+            cScript_SetGlobalArgFloat(4,.75f);
+            cScript_SetGlobalArgBool(5,false);
+            cScript_SetGlobalArgBool(6,true);
+            mbBunkerVRSpentShell = false;
+            _Global_CopyValues();
+            cLux_VR_ReportWeaponStateProbe(test++, !mbChamberedShell && mbBunkerVRSpentShell && mlMagazineCount == magazine &&
+                mfBunkerVRPumpPosition==.75f && !mbBunkerVRPumpRear && mbBunkerVRCheckSoundOpen);
+
+            HandleEvent(eGunEvent_HideEjectedBullet);
+            cLux_VR_ReportWeaponStateProbe(test++, !mbChamberedShell && !mbBunkerVRSpentShell && mlMagazineCount == magazine);
+
+            // Native pump must clear a retained case even with an empty tube.
+            mbBunkerVRSpentShell = true;
+            HandleEvent(eGunEvent_ShotgunPumpAction);
+            cLux_VR_ReportWeaponStateProbe(test++, !mbBunkerVRSpentShell && mbChamberedShell == (magazine>0) && mlMagazineCount == cMath_Max(0, magazine-1) &&
+                mfBunkerVRPumpPosition==0.f && !mbBunkerVRPumpRear && !mbBunkerVRCheckSoundOpen);
+
+            // God-mode FireStart on an empty chamber cannot create a case.
+            mbChamberedShell = false;
+            mbBunkerVRSpentShell = false;
+            int before = mlMagazineCount;
+            HandleEvent(eGunEvent_FireStart);
+            cLux_VR_ReportWeaponStateProbe(test++, !mbBunkerVRSpentShell && !mbChamberedShell && mlMagazineCount == before);
+        }
+        for (int magazine=0; magazine<=glShotgun_MagazineCapacity; ++magazine)
+        {
+            // Preserve the native fix for a reload interrupted by map transfer.
+            // A completed recovery must not feed/debit a second shell on Load.
+            mlMagazineCount = magazine;
+            mbChamberedShell = false;
+            mbBunkerVRSpentShell = true;
+            Save();
+            cScript_SetGlobalVarBool("Shotgun_ChamberShell", true);
+            Load();
+            cLux_VR_ReportWeaponStateProbe(test++, mbChamberedShell == (magazine>0) &&
+                mbBunkerVRSpentShell == (magazine==0) && mlMagazineCount == cMath_Max(0, magazine-1) &&
+                !cScript_GetGlobalVarBool("Shotgun_ChamberShell"));
+            Load();
+            cLux_VR_ReportWeaponStateProbe(test++, mbChamberedShell == (magazine>0) &&
+                mbBunkerVRSpentShell == (magazine==0) && mlMagazineCount == cMath_Max(0, magazine-1));
+        }
+        mlMagazineCount = 3;
+        mbChamberedShell = false;
+        mbBunkerVRSpentShell = true;
+        cScript_SetGlobalArgBool(2, false); // Poison stale argument storage.
+        cScript_SetGlobalArgString(0, mBaseObj.GetName());
+        _Global_CopyFromItemEntity();
+        cLux_VR_ReportWeaponStateProbe(56, mlMagazineCount == 3 && !mbChamberedShell && mbBunkerVRSpentShell);
+        mlMagazineCount = 5;
+        mbBunkerVRSpentShell = false;
+        cScript_SetGlobalArgBool(2, true);
+        cScript_SetGlobalArgString(0, mBaseObj.GetName());
+        _Global_CopyFromItemEntity();
+        cLux_VR_ReportWeaponStateProbe(57, mlMagazineCount == 5 && !mbChamberedShell && !mbBunkerVRSpentShell);
+        cScript_SetGlobalArgInt(0, 2);
+        cScript_SetGlobalArgBool(1, true);
+        cScript_SetGlobalArgBool(2, true);
+        _Global_CopyValues();
+        cLux_VR_ReportWeaponStateProbe(58, mlMagazineCount == 2 && mbChamberedShell && !mbBunkerVRSpentShell);
+        // Restore shared state before reporting completion; no test calls the
+        // inventory-consuming HideReloadBullet event or a projectile path.
+        MapTransfer_SaveState_Shotgun(savedMagazine, savedLive);
+        MapTransfer_SaveState_ShotgunSpent(savedSpent);
+        MapTransfer_SaveState_ShotgunHammer(savedHammer);
+        MapTransfer_SaveState_ShotgunPump(savedPump,savedRear,savedCheck);
+        cScript_SetGlobalVarBool("Shotgun_ChamberShell", savedPending);
+        int restoredMagazine = 0;
+        bool restoredLive = false;
+        MapTransfer_LoadState_Shotgun(restoredMagazine, restoredLive);
+        float restoredPump=0.f;bool restoredRear=false,restoredCheck=false;
+        MapTransfer_LoadState_ShotgunPump(restoredPump,restoredRear,restoredCheck);
+        cLux_VR_ReportWeaponStateProbe(60, restoredMagazine == savedMagazine && restoredLive == savedLive &&
+            MapTransfer_LoadState_ShotgunSpent() == savedSpent &&
+            MapTransfer_LoadState_ShotgunHammer() == savedHammer && cScript_GetGlobalVarBool("Shotgun_ChamberShell") == savedPending &&
+            restoredPump==savedPump && restoredRear==savedRear && restoredCheck==savedCheck);
+    }
+    // Diagnostic-only callback: exercise real Map::DestroyEntity while the
+    // caller still holds a borrowed script handle, before deferred cleanup.
+    void _Global_BunkerVRDeleteProbe()
+    {
+        if (!cLux_VR_DeferredOwnerProbe() ||
+            mBaseObj.GetName() != "BunkerVR_DeferredOwnerProbe_" + cLux_VR_GetEpoch()) return;
+        cLuxMap@ map = cLux_GetCurrentMap();
+        if (map !is null) map.DestroyEntity(mBaseObj);
+    }
+    bool OnInteract(int type, iPhysicsBody@ body, const cVector3f &in focus, const tString &in data)
+    {
+        // Diagnostic failure fallback must never insert this private fixture
+        // into the real inventory if the native preparation fence is missed.
+        if (cLux_VR_DeferredOwnerProbe() &&
+            mBaseObj.GetName() == "BunkerVR_DeferredOwnerProbe_" + cLux_VR_GetEpoch())
+        {
+            cLux_VR_ReportDeferredOwnerProbe(9, 0);
+            return false;
+        }
+        return cScrPropPickup::OnInteract(type, body, focus, data);
+    }
+
+#endif
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// INIT
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+		cScrPropWeapon_Base::Init();
+	}
+	
+	//------------------------------------------------------------
+	
+	///////////////////////////////
+	// SAVE/LOAD
+	///////////////////////////////
+	
+	//------------------------------------------------------------
+
+	void Save()
+	{
+		MapTransfer_SaveState_Shotgun(mlMagazineCount, mbChamberedShell);
+#if BUNKER_VR
+        BunkerVRCheckpointHeldWeapon();
+#endif
+#if BUNKER_VR
+        MapTransfer_SaveState_ShotgunSpent(mbBunkerVRSpentShell);
+        MapTransfer_SaveState_ShotgunHammer(mfBunkerVRHammerCocking);
+        MapTransfer_SaveState_ShotgunPump(mfBunkerVRPumpPosition,mbBunkerVRPumpRear,mbBunkerVRCheckSoundOpen);
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	void Load()
+	{
+		/////////////////
+		// Load vars
+		int lTempAmmo;
+		bool mbTempChamber;
+		MapTransfer_LoadState_Shotgun(lTempAmmo, mbTempChamber);
+
+		mlMagazineCount = lTempAmmo;
+		mbChamberedShell = mbTempChamber;
+#if BUNKER_VR
+        mbBunkerVRSpentShell = !mbChamberedShell && MapTransfer_LoadState_ShotgunSpent();
+        mfBunkerVRHammerCocking=MapTransfer_LoadState_ShotgunHammer();
+        MapTransfer_LoadState_ShotgunPump(mfBunkerVRPumpPosition,mbBunkerVRPumpRear,mbBunkerVRCheckSoundOpen);
+#endif
+		
+		/////////////////
+		// Fix for disappearing shell if player was reloading while moving between maps
+		if (cScript_GetGlobalVarBool("Shotgun_ChamberShell"))
+		{
+			if (mlMagazineCount > 0)
+			{
+				mlMagazineCount--;
+				mbChamberedShell = true;
+#if BUNKER_VR
+                mbBunkerVRSpentShell = false;
+                mfBunkerVRHammerCocking=1.f;
+                BunkerVRResetPumpAfterNativeCycle();
+#endif
+				
+				Save();
+			}
+			
+			cScript_SetGlobalVarBool("Shotgun_ChamberShell", false);
+		}
+		
+		/////////////////
+		// Update 
+		UpdateBulletVisibility();
+	}
+
+	//------------------------------------------------------------
+
+	///////////////////////////////
+	// GLOBAL
+	///////////////////////////////
+
+	//------------------------------------------------------------
+
+	void _Global_CopyFromItemEntity() override
+	{
+		cScrPropPickup::_Global_CopyFromItemEntity();
+		tString sSource = cScript_GetGlobalArgString(0);
+
+		cScript_SetGlobalArgInt(0, mlMagazineCount);
+		cScript_SetGlobalArgBool(1, mbChamberedShell);
+#if BUNKER_VR
+        cScript_SetGlobalArgBool(2, mbBunkerVRSpentShell && !mbChamberedShell);
+        cScript_SetGlobalArgFloat(3,mfBunkerVRHammerCocking);
+        cScript_SetGlobalArgFloat(4,mfBunkerVRPumpPosition);
+        cScript_SetGlobalArgBool(5,mbBunkerVRPumpRear);
+        cScript_SetGlobalArgBool(6,mbBunkerVRCheckSoundOpen);
+        cScript_SetGlobalArgBool(10,mbBunkerVRWeaponStateOwned);
+#endif
+		cScript_RunGlobalFunc(sSource, "cScrPropWeapon_Base", "_Global_CopyValues");
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_CopyValues() override
+	{
+		mlMagazineCount = cScript_GetGlobalArgInt(0);
+		mbChamberedShell = cScript_GetGlobalArgBool(1);
+#if BUNKER_VR
+        mbBunkerVRSpentShell = !mbChamberedShell && cScript_GetGlobalArgBool(2);
+        mfBunkerVRHammerCocking=cMath_Clamp(cScript_GetGlobalArgFloat(3),0.f,1.f);
+        float pumpPosition=cScript_GetGlobalArgFloat(4);
+        bool pumpValid=pumpPosition>=0.f && pumpPosition<=1.f;
+        mfBunkerVRPumpPosition=pumpValid?pumpPosition:0.f;
+        mbBunkerVRPumpRear=pumpValid && cScript_GetGlobalArgBool(5);
+        mbBunkerVRCheckSoundOpen=pumpValid && cScript_GetGlobalArgBool(6);
+        mbBunkerVRWeaponStateOwned=cScript_GetGlobalArgBool(10);
+#endif
+
+		cScrPropWeapon_Base::_Global_CopyValues();
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanFire() override
+	{
+		cScript_SetGlobalReturnBool(mbChamberedShell);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetHasSpentBullets() override
+	{
+		cScript_SetGlobalReturnBool(false);
+	}
+	
+	//------------------------------------------------------------
+	
+#if BUNKER_VR
+
+    void _Global_GetSpentShellRetained()
+    {
+        cScript_SetGlobalReturnBool(mbBunkerVRSpentShell && !mbChamberedShell);
+    }
+
+#endif
+	void _Global_GetShellIsChambered()
+	{
+		cScript_SetGlobalReturnBool(mbChamberedShell);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void HandleEvent(eGunEvent aEvent) override
+	{
+#if BUNKER_VR
+        if (BunkerVRControlsThisWeapon() && (aEvent == eGunEvent_HideReloadBullet || aEvent == eGunEvent_ShotgunFeedNewShell || aEvent == eGunEvent_HideEjectedBullet || aEvent == eGunEvent_ShowEjectedBullet || aEvent == eGunEvent_ShotgunPumpAction)) return;
+#endif
+#if BUNKER_VR
+
+        if (aEvent == eGunEvent_HideReloadBullet)
+        {
+            if (mlMagazineCount < 0 || mlMagazineCount >= glShotgun_MagazineCapacity) return;
+            if (!BunkerVR_TakeLooseRound("ShotgunAmmunition")) return;
+            ++mlMagazineCount;
+            if (!mbChamberedShell) cScript_SetGlobalVarBool("Shotgun_ChamberShell", true);
+            UpdateBulletVisibility();
+            return;
+        }
+
+#endif
+		cScrPropWeapon_Base::HandleEvent(aEvent);
+		
+		//////////////////
+		// Fire anim started!
+		if (aEvent == eGunEvent_FireStart)
+		{
+#if BUNKER_VR
+            mbBunkerVRSpentShell = mbBunkerVRSpentShell || mbChamberedShell;
+            if(BunkerVRControlsThisWeapon())mfBunkerVRHammerCocking=0.f;
+#endif
+			mbChamberedShell = false;
+#if BUNKER_VR
+            if(cLux_VR_MotionControlsActive() && BunkerVRCarrierOwnsWeaponState())Save();
+#endif
+		}
+		
+		//////////////////
+		// Feed new shell
+		else if (aEvent == eGunEvent_ShotgunFeedNewShell)
+		{
+			SetSubmeshVisible(gsShotgun_ReloadShell, true);
+			SetSubmeshVisible(gsShotgun_MagazineShell, mlMagazineCount>1);
+		}
+		
+		//////////////////
+		// Hide reload bullet and enable real one
+		else if (aEvent == eGunEvent_HideReloadBullet)
+		{
+			mlMagazineCount = cMath_Min(mlMagazineCount+1, glShotgun_MagazineCapacity);
+			UpdateBulletVisibility();
+			
+			if (mbChamberedShell == false)
+				cScript_SetGlobalVarBool("Shotgun_ChamberShell", true);
+			
+			//////////////////
+			// Remove from inventory
+			tString sItem = ItemType_GetFirstInInventory("ShotgunAmmunition");	
+			if (sItem != "")
+				Item_RemoveFromInventory(sItem);
+		}
+		
+		//////////////////
+		// Ejected shell
+		else if (aEvent == eGunEvent_HideEjectedBullet)
+		{	
+#if BUNKER_VR
+            mbBunkerVRSpentShell = false;
+#endif
+			SetSubmeshVisible(gsShotgun_ChamberShellMesh_Unspent, false);
+			SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, false);
+		}
+		else if (aEvent == eGunEvent_ShowEjectedBullet)
+		{	
+			SetSubmeshVisible(gsShotgun_ChamberShellMesh_Unspent, true);
+			SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, true);
+		}		
+		
+		//////////////////
+		// Chamber new shell
+		else if (aEvent == eGunEvent_ShotgunPumpAction)
+		{
+#if BUNKER_VR
+            mbBunkerVRSpentShell = false;
+            mfBunkerVRHammerCocking=1.f;
+            BunkerVRResetPumpAfterNativeCycle();
+#endif
+			if (mlMagazineCount > 0)
+			{
+				mlMagazineCount--;
+				mbChamberedShell = true;
+			}
+			
+			UpdateBulletVisibility();	
+		
+			cScript_SetGlobalVarBool("Shotgun_ChamberShell", false);
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// HELPERS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void UpdateBulletVisibility() override
+	{
+		SetSubmeshVisible(gsShotgun_ChamberShellMesh_Unspent, mbChamberedShell);
+		SetSubmeshVisible(gsShotgun_MagazineShell, mlMagazineCount > 0);
+		
+		SetSubmeshVisible(gsShotgun_ChamberShellMesh_Spent, false);
+		SetSubmeshVisible(gsShotgun_ReloadShell, false);
+	}
+	
+	//------------------------------------------------------------
+	
+	bool GetFullyLoaded() override
+	{	
+		return mlMagazineCount >= glShotgun_MagazineCapacity;
+	}
+	
+	//------------------------------------------------------------
+	
+	void SetSubmeshVisible(const tString &in asSubmesh, bool abX)
+	{
+		cSubMeshEntity@ pMeshEnt = mBaseObj.GetMeshEntity().GetSubMeshEntityName(asSubmesh);
+		if (pMeshEnt !is null)
+			pMeshEnt.SetVisible(abX);
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+/*	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		cMeshEntity@ pMesh = mBaseObj.GetMeshEntity();
+		for (int i = 0; i < pMesh.GetAnimationStateNum(); i++)
+		{
+			cAnimationState@ state = pMesh.GetAnimationState(i);
+			if (state.GetWeight() <= 0) continue;
+			if (state.IsActive() == false) continue;
+			tString sName = state.GetName();
+			cColor col = cColor_White;
+			float fSize = 14;
+			afStartY = cLux_DrawDebugText("!!    '" + sName + "'", afStartY, fSize, col);
+		}
+		
+		return afStartY;
+	}*/
+	
+	//------------------------------------------------------------
+	
+/*	void OnRenderSolid(cRendererCallbackFunctions@ apFunctions)
+	{
+		iPhysicsBody@ pBody = mBaseObj.GetBodyFromName("Body_BulletStart");
+		
+		cVector3f vControlPoint = cLux_GetPlayer().GetCamera().GetPosition() + cLux_GetPlayer().GetCamera().GetForward()*6;
+		cVector3f vAimPos = pBody.GetWorldPosition()+pBody.GetWorldMatrix().GetTranspose().GetForward()*5;
+		
+		apFunctions.GetLowLevelGfx().DrawLine(pBody.GetWorldPosition(),  vAimPos,  cColor(10,0,0,1));
+		apFunctions.GetLowLevelGfx().DrawLine(cLux_GetPlayer().GetCamera().GetPosition(),  vControlPoint,  cColor(0,10,0,1));
+	}*/
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	int mlMagazineCount = 0;
+	bool mbChamberedShell = false;
+}

@@ -1,0 +1,81 @@
+<Entity>
+  <ModelData>
+    <Entities />
+    <Mesh Filename="entities/bunker_vr/ammunition/revolver_live.msh">
+      <SubMesh ID="0" Name="ammunition" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="entities/bunker/gameplay/revolver/revolver_bunker.mat" Static="true" />
+    </Mesh>
+    <Bones />
+    <Shapes>
+      <Shape ID="1" Name="RoundShape" WorldPos="-0.0246780757 -2.32830644e-09 -9.31322575e-10" Rotation="0 0 0" Scale="0.0493561514 0.0120566702 0.0120566953" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+    </Shapes>
+    <Bodies>
+      <Body ID="2" Name="RoundBody" WorldPos="-0.0246780757 -2.32830644e-09 -9.31322575e-10" Rotation="0 0 0" Scale="1 1 1" Material="" Mass=".012" AngularDamping=".1" LinearDamping=".05" MaxAngularSpeed="40" MaxLinearSpeed="30" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="true" Volatile="false" UseSurfaceEffects="false" HasGravity="true" BlocksLight="false">
+        <Children>
+          <Child ID="0" />
+        </Children>
+        <Shape ID="1" />
+      </Body>
+    </Bodies>
+    <Joints />
+    <Animations />
+    <ProcAnimations />
+  </ModelData>
+  <UserDefinedVariables EntityType="Prop_Pickup">
+    <Var ObjectId="4294967295" Name="Health" Value="100" />
+    <Var ObjectId="4294967295" Name="Toughness" Value="0" />
+    <Var ObjectId="4294967295" Name="MaxInteractDistance" Value="0" />
+    <Var ObjectId="4294967295" Name="EventTag" Value="" />
+    <Var ObjectId="4294967295" Name="ShowHints" Value="false" />
+    <Var ObjectId="4294967295" Name="LifeLength" Value="0" />
+    <Var ObjectId="4294967295" Name="DissolveDuringLifeDecrease" Value="true" />
+    <Var ObjectId="4294967295" Name="QuickSave" Value="true" />
+    <Var ObjectId="4294967295" Name="FullGameSave" Value="true" />
+    <Var ObjectId="4294967295" Name="BlocksLineOfSight" Value="false" />
+    <Var ObjectId="4294967295" Name="MainPhysicsBody" Value="RoundBody" />
+    <Var ObjectId="4294967295" Name="NoGravityWhenUnderwater" Value="false" />
+    <Var ObjectId="4294967295" Name="DisableFreezeAtStart" Value="true" />
+    <Var ObjectId="4294967295" Name="CustomScriptFile" Value="" />
+    <Var ObjectId="4294967295" Name="CustomScriptClass" Value="" />
+    <Var ObjectId="4294967295" Name="ShowMesh" Value="true" />
+    <Var ObjectId="4294967295" Name="DissolveOnDestruction" Value="false" />
+    <Var ObjectId="4294967295" Name="DissolveTime" Value="1.0" />
+    <Var ObjectId="4294967295" Name="RandomizeAnimationStart" Value="true" />
+    <Var ObjectId="4294967295" Name="RootMotionBone" Value="" />
+    <Var ObjectId="4294967295" Name="EffectsOnSound" Value="" />
+    <Var ObjectId="4294967295" Name="EffectsOffSound" Value="" />
+    <Var ObjectId="4294967295" Name="EffectsOnTime" Value="1" />
+    <Var ObjectId="4294967295" Name="EffectsOffTime" Value="1" />
+    <Var ObjectId="4294967295" Name="StaticMoveCheckCollision" Value="false" />
+    <Var ObjectId="4294967295" Name="StaticMoveStartSound" Value="" />
+    <Var ObjectId="4294967295" Name="StaticMoveStopSound" Value="" />
+    <Var ObjectId="4294967295" Name="StaticMoveLoopSound" Value="" />
+    <Var ObjectId="4294967295" Name="StaticMoveLoopSoundFade" Value="true" />
+    <Var ObjectId="4294967295" Name="BreakActive" Value="false" />
+    <Var ObjectId="4294967295" Name="CustomBreakBehaviour" Value="false" />
+    <Var ObjectId="4294967295" Name="BreakOnlyOnMainBody" Value="false" />
+    <Var ObjectId="4294967295" Name="BreakDestroyJoints" Value="false" />
+    <Var ObjectId="4294967295" Name="BreakMinEnergy" Value="100" />
+    <Var ObjectId="4294967295" Name="BreakEntity" Value="" />
+    <Var ObjectId="4294967295" Name="BreakEntityAlignBody" Value="" />
+    <Var ObjectId="4294967295" Name="BreakSound" Value="" />
+    <Var ObjectId="4294967295" Name="BreakAIEventSoundRadius" Value="12" />
+    <Var ObjectId="4294967295" Name="BreakAIEventSoundPrio" Value="4" />
+    <Var ObjectId="4294967295" Name="BreakParticleSystem" Value="" />
+    <Var ObjectId="4294967295" Name="BreakImpulse" Value="4" />
+    <Var ObjectId="4294967295" Name="ItemType" Value="Ammunition" />
+    <Var ObjectId="4294967295" Name="ContentSubType" Value="" />
+    <Var ObjectId="4294967295" Name="ContentLevel" Value="1" />
+    <Var ObjectId="4294967295" Name="ContentColor" Value="0 0 0 0" />
+    <Var ObjectId="4294967295" Name="OnlyNeedOne" Value="false" />
+    <Var ObjectId="4294967295" Name="PutAwayAfter" Value="true" />
+    <Var ObjectId="4294967295" Name="AnimationName" Value="" />
+    <Var ObjectId="4294967295" Name="PickupSound" Value="player/foley/action/pickup/ammo" />
+    <Var ObjectId="4294967295" Name="IsRatFood" Value="false" />
+    <Var ObjectId="4294967295" Name="AttractEnabled" Value="false" />
+    <Var ObjectId="4294967295" Name="AttractDistance" Value="5" />
+    <Var ObjectId="4294967295" Name="LifeTime" Value="-1" />
+    <Var ObjectId="4294967295" Name="FeedingSlotsCount" Value="2" />
+    <Var ObjectId="4294967295" Name="Priority" Value="0" />
+    <Var ObjectId="4294967295" Name="UseFullnessAnimation" Value="false" />
+  </UserDefinedVariables>
+</Entity>

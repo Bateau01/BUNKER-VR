@@ -1,0 +1,835 @@
+#include "interfaces/Prop_Interface.hps"
+
+#include "custom/helpers/helper_modules_custom.hps"
+#include "helpers/helper_modules.hps"
+#include "helpers/helper_props.hps"
+
+class cScrPropReadableDogTag : iScrProp, iScrProp_Interface
+{
+#if BUNKER_VR
+    // VR physical readable (SOMA X108). Native permission (CanInteract,
+    // CanBePickedUp, InteractionDisabled, sticky-stuck) stays authoritative.
+    // The authored record runs once; the object then stays a physical prop
+    // that can be held and thrown. Regrab is physical ownership only.
+    [nosave] bool mbBVRPhysicalRead=false;
+    [nosave] int mlBVRRecordCount=0,mlBVRHeldTicks=0;
+    bool BunkerVRReadableCarryable()
+    {
+        return mBaseObj.IsActive() && !mBaseObj.GetInteractionDisabled() && !mbIsHudVersion &&
+            mBaseObj.GetParentType()!=eParentType_StickyStuck && !mBaseObj.GetStaticPhysics() &&
+            mBaseObj.GetBodyNum()==1 && mBaseObj.GetMainBody() !is null;
+    }
+    void _Global_BunkerVRAllowsPhysicalGrab()
+    {
+        // Capability only; CanInteract, live contact and a fresh edge are
+        // checked separately. No authored interaction runs here.
+        cScript_SetGlobalReturnBool(BunkerVRReadableCarryable());
+    }
+    bool BunkerVRCarryReadable(uint64 intent,iPhysicsBody@ body)
+    {
+        tID owner=mBaseObj.GetID(),bodyID=body.GetID();
+        // Detach from an authored parent (drawer, shelf) before simulation.
+        mBaseObj.RemoveEntityAttachment();
+        if(body.GetMass()<.05f)body.SetMass(.2f);
+        body.SetGravity(true);
+        body.SetCollideCharacter(false);
+        body.Enable();
+        mBaseObj.SetSaveDataIsUpdated(true);
+        mbBVRPhysicalRead=true;
+        // R24 #16 (user: "the string should disappear on grab, leaving only the
+        // tag"): the *_withstring dog tags carry the string as their own
+        // submeshes (string, string_shadow); taken, only the tag remains.
+        // Display only, applied at every grab (a reload may show it again until then).
+        if(mBaseObj.GetMeshEntity() !is null)
+        {
+            array<tString> strings={"string","string_shadow"};
+            for(uint s=0;s<strings.length();++s)
+            {
+                cSubMeshEntity@ sub=mBaseObj.GetMeshEntity().GetSubMeshEntityName(strings[s]);
+                if(sub !is null)sub.SetVisible(false);
+            }
+        }
+        @body=cLux_ID_Body(bodyID);
+        if(body is null || !cLux_VR_GrabIntentMatches(intent,body)){cLux_VR_CancelGrabIntent(intent);return false;}
+        if(!cLux_VR_StartPhysicalGrab(intent,body))return false;
+        @body=cLux_ID_Body(bodyID);
+        if(cLux_ID_Prop(owner) is null || body is null || !cLux_VR_GrabIntentMatches(intent,body))return false;
+        if(mBaseObj.GetParentType()==eParentType_Sticky)
+            cScript_RunGlobalFunc(mBaseObj.GetParentName(),"","_Global_BodyIsInteractedWith");
+        @body=cLux_ID_Body(bodyID);
+        if(cLux_ID_Prop(owner) is null || body is null || !cLux_VR_GrabIntentMatches(intent,body))return false;
+        return cLux_VR_AcceptPhysicalGrab(intent,body);
+    }
+    void _Global_BunkerVRReadableProbe()
+    {
+        cScript_SetGlobalArgString(0,msNameID);
+        cScript_SetGlobalArgInt(1,mlBVRRecordCount);
+        cScript_SetGlobalArgBool(2,msNameID!="" && Sketchbook_GetHasCode(msNameID));
+        cScript_SetGlobalArgInt(3,mlBVRHeldTicks);
+        cScript_SetGlobalReturnBool(mbIsRead);
+    }
+    // R88l (audit 19): native OpenSound/CloseSound (player/foley/action/pickup/dogtag) are played only by
+    // State_Interact_ReadDogTag (Sound_PlayGui at SetupReading and at the exit). VR plays them at the matching
+    // moments: the accepted physical grab and the release. Same rule as helper_audio Sound_PlayGui.
+    [nosave] bool mbBVRTagWasHeld=false;
+    void BunkerVRDogTagSound(const tString &in sound)
+    {
+        if(sound=="")return;
+        tString ext=cString_GetFileExt(sound);
+        if(ext=="" || ext=="snt")cLux_PlayGuiSoundData(sound,eSoundEntryType_Gui,1.0f,true);
+        else cSound_PlayGui(sound,false,1.0f,cVector3f(0,0,0),eSoundEntryType_Gui);
+    }
+    // R88l (audit 18): the world *_withstring meshes carry no digit submeshes (e.g. dogtag_auclair_3397_withstring:
+    // lp3, string, string_shadow, auclair3397). Natively the code is shown on the OpenEntityFile copy
+    // (dogtag_auclair.ent: dogtag_number_p1..p4), created by OnInteract and dressed by SetupReadableCode from the
+    // live msCombination (randomized by RandomizerHandler through _Global_SetCombination). While a VR hand holds a
+    // coded string tag, that same native open copy is shown in place of the world tag, aligned plate on plate; the
+    // world tag's mesh is hidden; release hides the copy and shows the world tag. A plain tag that carries the
+    // digit submeshes itself is dressed directly. Physics, ownership, the read rule and the callbacks stay on the
+    // world tag.
+    // Open-copy space -> world lp3 space, exact rigid fits of the 632 lp3 vertices (Kabsch, max error < 1e-6 m)
+    // for all 28 lp3 open copies (one fit, spread < 0.5 deg / 0.08 mm) and for Millard's open copies, whose
+    // plate submesh is "dogtag" under a -90 deg node rotation.
+    [nosave] bool mbBVROpenShown=false;
+    [nosave] tString msBVROpenCode="";
+    cMatrixf BunkerVRDogTagOpenToPlate(bool millard)
+    {
+        cVector3f c0=millard?cVector3f(-1,0,0):cVector3f(1,0,0);
+        cVector3f c1=millard?cVector3f(0,.29237f,-.9563f):cVector3f(0,.9563f,.29237f);
+        cVector3f c2=millard?cVector3f(0,-.9563f,-.29237f):cVector3f(0,-.29237f,.9563f);
+        cMatrixf rows=cMatrixf_Identity;
+        rows.SetRight(c0);rows.SetUp(c1);rows.SetForward(c2);
+        cMatrixf m=rows.GetTranspose();          // columns = open-copy axes in lp3 space
+        m.SetTranslation(cVector3f(0,.00877f,-.00517f));
+        return m;
+    }
+    cLuxProp@ BunkerVRDogTagOpenProp()
+    {
+        if(msCombination=="" || msOpenEntityFile=="" || msOpenEntityFile==GetBase().GetFileName())return null;
+        cLuxMap@ map=cLux_GetCurrentMap();
+        if(map is null)return null;
+        if(mpOpenEntity is null)
+        {
+            // The native OnInteract creation (name, file, no collision, mass 0, no map transfer). A copy saved
+            // by an earlier session is adopted by its name instead of creating a second one.
+            tString name=GetBase().GetName()+"_open";
+            iLuxEntity@ created=map.GetEntityByName(name);
+            if(created is null){map.CreateEntity(name,msOpenEntityFile,cMatrixf_Identity,cVector3f(1));@created=map.GetLatestEntity();}
+            if(created is null || created.GetName()!=name)return null;
+            @mpOpenEntity=created;
+            for(int i=0;i<mpOpenEntity.GetBodyNum();i++)
+            {
+                iPhysicsBody@ b=mpOpenEntity.GetBody(i);
+                if(b is null)continue;
+                b.SetCollideCharacter(false);b.SetCollide(false);b.SetCollideRagDoll(false);b.SetMass(0);
+            }
+            mpOpenEntity.SetActive(false);
+            cLux_ToProp(mpOpenEntity).SetAllowMapTransfer(false);
+            cScript_RunGlobalFunc(mpOpenEntity.GetName(),"","_Global_SetIsHudVersion");
+            mpOpenEntity.SetVarBool("IsHUDVersion",true);
+            msBVROpenCode="";
+        }
+        if(msBVROpenCode!=msCombination){SetupReadableCode();msBVROpenCode=msCombination;}
+        return cLux_ToProp(mpOpenEntity);
+    }
+    void BunkerVRDogTagHideOpen()
+    {
+        if(!mbBVROpenShown)return;
+        mbBVROpenShown=false;
+        cLuxProp@ open=mpOpenEntity is null?null:cLux_ToProp(mpOpenEntity);
+        if(open !is null){open.SetActive(false);open.SetMeshScaleMul(cVector3f(1,1,1));open.SetInteractionDisabled(false);}
+        if(mBaseObj.GetMeshEntity() !is null)mBaseObj.GetMeshEntity().SetVisible(true);
+    }
+    // Per update (OnUpdate): grab/release sounds' release edge and the code display.
+    void BunkerVRDogTagDisplayStep()
+    {
+        uint64 epoch=cLux_VR_GetEpoch();
+        bool held=cLux_VR_PhysicallyHeldEntity(epoch,mBaseObj.GetID());
+        if(mbBVRTagWasHeld && !held)BunkerVRDogTagSound(msCloseSound);
+        mbBVRTagWasHeld=held;
+        uint side=2;
+        for(uint s=0;s<2;++s)if(cLux_VR_HandHoldsEntity(epoch,s,mBaseObj.GetID())){side=s;break;}
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(side>1 || mesh is null || msCombination==""){BunkerVRDogTagHideOpen();return;}
+        // A plain coded tag carries the digit submeshes: the native code materials on the tag itself.
+        if(mesh.GetSubMeshEntityName("dogtag_number_p1") !is null)
+        {
+            if(msBVROpenCode!=msCombination)
+            {
+                for(int i=0;i<4;i++)
+                    Prop_SetCustomMaterial(mBaseObj.GetName(),"dogtag_number_0"+cString_Sub(msCombination,i,1)+".mat","dogtag_number_p"+(i+1));
+                msBVROpenCode=msCombination;
+            }
+            return;
+        }
+        cSubMeshEntity@ plate=mesh.GetSubMeshEntityName("lp3");
+        if(plate is null || mesh.GetSubMeshEntityName("string") is null){BunkerVRDogTagHideOpen();return;}
+        cLuxProp@ open=BunkerVRDogTagOpenProp();
+        cMeshEntity@ openMesh=open is null?null:open.GetMeshEntity();
+        if(openMesh is null){BunkerVRDogTagHideOpen();return;}
+        bool millard=openMesh.GetSubMeshEntityName("lp3") is null;
+        if(millard && openMesh.GetSubMeshEntityName("dogtag") is null){BunkerVRDogTagHideOpen();return;}
+        cMatrixf m=cMath_MatrixMul(plate.GetWorldMatrix(),BunkerVRDogTagOpenToPlate(millard));
+        cVector3f x=cMath_MatrixMul3x3(m,cVector3f(1,0,0)),y=cMath_MatrixMul3x3(m,cVector3f(0,1,0)),z=cMath_MatrixMul3x3(m,cVector3f(0,0,1));
+        float sx=x.Length(),sy=y.Length(),sz=z.Length();
+        if(sx<.0001f || sy<.0001f || sz<.0001f){BunkerVRDogTagHideOpen();return;}
+        if(cMath_Vector3Dot(cMath_Vector3Cross(x,y),z)<0)z=z*-1.f;   // mirrored instance: keep a right-handed frame
+        cMatrixf rows=cMatrixf_Identity;
+        rows.SetRight(x/sx);rows.SetUp(y/sy);rows.SetForward(z/sz);
+        cMatrixf rigid=rows.GetTranspose();
+        rigid.SetTranslation(m.GetTranslation());
+        open.SetActive(true);open.SetInteractionDisabled(true);
+        open.SetMatrix(rigid);open.SetMeshScaleMul(cVector3f(sx,sy,sz));   // the instance scale (1.5 long tags)
+        mesh.SetVisible(false);mbBVROpenShown=true;
+        // Drawn on the held tag body every render (R88l: the held-body latch; the hand-anchor latch drew the
+        // tool-posed hand on the update's served root, 4.45 mm off its controller in dogtagcadence 1861).
+        cLux_VR_LatchHeldHandDisplay(epoch,side,openMesh.GetID());
+    }
+    // Seconds since a read tag left the hand (vanish timing; not saved).
+    [nosave] float mfBVRReleasedTime=0;
+    void BunkerVRDogTagRetire(uint64 alID)
+    {
+        if(!mbIsRead || !mBaseObj.IsActive())return;
+        if(cLux_VR_PhysicallyHeldEntity(cLux_VR_GetEpoch(),mBaseObj.GetID()))mfBVRReleasedTime=0;
+        else
+        {
+            mfBVRReleasedTime+=.1f;
+            iPhysicsBody@ body=mBaseObj.GetMainBody();
+            bool settled=body is null || body.GetLinearVelocity().Length()<.05f;
+            if((mfBVRReleasedTime>=.4f && settled) || mfBVRReleasedTime>=2.5f)
+            {
+                mfBVRReleasedTime=0;
+                GetBase().SetActive(false);
+                return;
+            }
+        }
+        // Engine timers continue when the floor contacts put the prop to sleep.
+        mBaseObj.Timer_Add("BVR_DogTagRetire",.1f,"BunkerVRDogTagRetire");
+    }
+    void _Global_BunkerVRDogtagTouchesPlate()
+    {
+        // Called only by physical selection, never by native flat read.
+        cScript_SetGlobalReturnBool(false);
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        if(mesh is null)return;
+        cSubMeshEntity@ plate=mesh.GetSubMeshEntityName("lp3");
+        if(plate is null || mesh.GetSubMeshEntityName("string") is null)
+        {
+            // The generator code sign and bare tags also use this class.
+            // Their exact native body contact already defines their surface.
+            cScript_SetGlobalReturnBool(true);return;
+        }
+        cMatrixf frame=plate.GetWorldMatrix();
+        cVector3f hit=cMath_MatrixMul(cMath_MatrixInverse(frame),cScript_GetGlobalArgVector3f(0));
+        // lp3 bounds from the 30 stock hanging meshes. A 6 mm margin covers
+        // the Newton contact skin and lets a fingertip catch a rolled edge.
+        cScript_SetGlobalReturnBool(cMath_Abs(hit.x)<=.0535f &&
+            hit.y>=-.0085f && hit.y<=.0255f && hit.z>=-.0447f && hit.z<=.0342f);
+    }
+    [nosave] bool mbBVRPlateShape=false;
+    void BunkerVRFitDogtagPlate()
+    {
+        // Sleeping world tags stop receiving updates until they are grabbed.
+        // The configured input mode is already known on the first update;
+        // waiting for the first tracked controller sample is too late.
+        if(mbBVRPlateShape || mbIsHudVersion || cLux_VR_ActiveInputMode()!=0 ||
+            mBaseObj.GetStaticPhysics() || mBaseObj.GetParentType()==eParentType_StickyStuck ||
+            mBaseObj.GetBodyNum()!=1)return;
+        cMeshEntity@ mesh=mBaseObj.GetMeshEntity();
+        cSubMeshEntity@ plateMesh=mesh is null?null:mesh.GetSubMeshEntityName("lp3");
+        if(plateMesh is null || mesh.GetSubMeshEntityName("string") is null)return;
+        iPhysicsBody@ body=mBaseObj.GetMainBody();
+        if(body is null || body.GetShape() is null ||
+            cLux_VR_PhysicallyHeldEntity(cLux_VR_GetEpoch(),mBaseObj.GetID()))return;
+        cLuxMap@ map=mBaseObj.GetMap();
+        iPhysicsWorld@ world=map is null?null:map.GetPhysicsWorld();
+        if(world is null)return;
+
+        // All 30 stock with-string meshes share these plate bounds. Newton
+        // takes the box in body-local space, which differs from the mesh origin
+        // by the offset to the centre of the original string collider.
+        // Resolve the visible submesh world transform, including its authored
+        // instance scale. The logical prop origin follows a different frame.
+        cMatrixf plate=cMath_MatrixMul(plateMesh.GetWorldMatrix(),
+            cMath_MatrixTranslate(cVector3f(-.00002f,.00851f,-.00527f)));
+        cMatrixf local=cMath_MatrixMul(cMath_MatrixInverse(body.GetWorldMatrix()),plate);
+        // OnUpdate will retry if the world-to-body link is still initializing.
+        if(local.GetTranslation().SqrLength()>.40f*.40f)return;
+        // This is a rigid submesh, not a 0.01-scale weapon animation bone.
+        // Keep the actual instance scale in the extents, not in the box frame.
+        cVector3f x=cMath_MatrixMul3x3(local,cVector3f(1,0,0));
+        cVector3f y=cMath_MatrixMul3x3(local,cVector3f(0,1,0));
+        cVector3f z=cMath_MatrixMul3x3(local,cVector3f(0,0,1));
+        float sx=x.Length(),sy=y.Length(),sz=z.Length();
+        if(sx<.0001f || sy<.0001f || sz<.0001f)return;
+        cVector3f size(.098f*sx,.024f*sy,.071f*sz);
+        if(cMath_Vector3Dot(cMath_Vector3Cross(x,y),z)<0)z=z*-1.f;
+        cMatrixf rows=cMatrixf_Identity;
+        rows.SetRight(x/sx);rows.SetUp(y/sy);rows.SetForward(z/sz);
+        cMatrixf frame=rows.GetTranspose();
+        frame.SetTranslation(local.GetTranslation());
+        iCollideShape@ shape=world.CreateBoxShape(size,frame);
+        if(shape is null)return;
+        body.SetShape(shape);
+        mbBVRPlateShape=true;
+    }
+#endif
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// INIT
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void Init()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// LOADING
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void SetupAfterLoad(cWorld @apWorld, cResourceVarsObject@ apVars, cResourceVarsObject@ apInstanceVars)
+	{
+		///////////////////////////////////
+		// Type vars
+		msOpenEntityFile = apVars.GetVarString("OpenEntityFile", "");
+		if (msOpenEntityFile == "") 
+			msOpenEntityFile = GetBase().GetFileName();
+		mfDistanceFromCamera = apVars.GetVarFloat("DistanceFromCamera", 0.3f);
+		mfYStartOffset = apVars.GetVarFloat("YStartOffset", -0.5f);
+		msOpenSound = apVars.GetVarString("OpenSound", "");
+		msCloseSound = apVars.GetVarString("CloseSound", "");
+		msPageTurnSound = apVars.GetVarString("PageTurnSound", "");
+		msHighResMaterial = apVars.GetVarString("HighResMaterial", "");
+		mfNoteScale = apVars.GetVarFloat("PopUpScale", 1.0f);
+		mfNoteYOffs = apVars.GetVarFloat("PopUpYOffset", 0.0f);
+
+		msNameID = apVars.GetVarString("NameID", "");
+		msCombination = apVars.GetVarString("Code", "");
+		
+		msTextCategory = "CodesUI";
+		msFrontTextEntry = msNameID;
+
+		///////////////////////////////////
+		// Instance vars
+		msCloseCallback = apInstanceVars.GetVarString("CloseCallback", "");
+		mfFOV = cMath_ToRad(apInstanceVars.GetVarFloat("VerticalFOV", 70));
+		
+		msAddCodeCallback = apInstanceVars.GetVarString("AddCodeCallback", "");
+		
+		mbRandomizeable = apInstanceVars.GetVarBool("Randomizeable", false);
+		
+		if (mbRandomizeable && msAddCodeCallback != "")
+			Warning("Prop_ReadableDogtag '"+mBaseObj.GetName()+"' has msAddCodeCallback set to '"+msAddCodeCallback+"' and is also set to be randomized. Randomizing the dogtag will remove the callback!");
+		
+		// Turn off any effects. This is to remove illumination which might have
+		// been added in the .mat file. It's turned on again when the prop is
+		// popped up to be read, and turned off when put back in-level.
+		//mBaseObj.SetEffectsActive(false,false);
+
+		if (mBaseObj.GetBaseMaterial() !is null) 
+		{
+			if (mBaseObj.GetBaseMaterial().GetForceFullScaleTextures() == false)
+			{
+				//////
+				// Readables should use materials that force fullscale textures
+				Warning("Prop_ReadableDogtag '"+mBaseObj.GetName()+"' with base material '"+mBaseObj.GetBaseMaterial().GetName()+"' doesn't force full scale textures");
+			}
+		}
+		
+		mBaseObj.SetMaxInteractDistance(1.25);
+#if BUNKER_VR
+        BunkerVRFitDogtagPlate();
+#endif
+
+		/////////////
+		// Preload open file
+		cLux_PreloadEntity(msOpenEntityFile);
+
+		for(int i = 0; i < 9; ++i)
+			Material_Preload("dogtag_number_0"+i+".mat");
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnUpdate(float afTimeStep)
+	{
+#if BUNKER_VR
+        BunkerVRFitDogtagPlate();
+        // 2026-11-13 authored grips: a held tag is drawn in the authored key
+        // pinch (Blender, assets/custom-hand-poses.json dogtag_pinch) at one of
+        // its ends/faces, the one nearest the hand. Visual only.
+        for(uint bvrHand=0;bvrHand<2;++bvrHand)
+            if(cLux_VR_HandHoldsEntity(cLux_VR_GetEpoch(),bvrHand,mBaseObj.GetID()))
+            {
+                // R28 (user: "Dog tag pose grabbing air"): the grab box of a
+                // *_withstring tag is the 29 cm string's box, the string is
+                // hidden on grab, and the plate sits at one end of it. The
+                // frame is the PLATE; the DLL brings it into the pinch once.
+                cMeshEntity@ bvrMesh=mBaseObj.GetMeshEntity();
+                cSubMeshEntity@ bvrPlate=bvrMesh is null?null:bvrMesh.GetSubMeshEntityName("lp3");
+                bool bvrString=bvrPlate !is null && bvrMesh.GetSubMeshEntityName("string") !is null;
+                // On pickup the body drives the detached LP3 renderable. Use
+                // its live world transform for the authored pinch. The prop's
+                // logical frame can retain the offset to the old string body.
+                cMatrixf bvrM=bvrString?bvrPlate.GetWorldMatrix():mBaseObj.GetMatrix();
+                cVector3f bvrAt=bvrString?cVector3f(0,0.0085,-0.0053):cVector3f(0),bvrX=bvrString?cVector3f(0.999,0.013,-0.036):cVector3f(1,0,0),
+                    bvrY=bvrString?cVector3f(-0.002,0.958,0.287):cVector3f(0,1,0);
+                cVector3f plateLongAxis=cMath_MatrixMul3x3(bvrM,bvrX);
+                // Stock tags use either full 1.0 scale or a 1.5 longitudinal
+                // scale. Select the authored contact fit from the live plate.
+                int plateGrip=plateLongAxis.SqrLength()>=1.25f*1.25f?28:11;
+                // R88u: the plate frame as it lies (X long axis, Y front normal); the DLL seat chooses the variant
+                // from the player's view once per hold (DOGTAG_FLAGS MechGripViewChoice), for either hand.
+                cLux_VR_MechGrip(cLux_VR_GetEpoch(),bvrHand,plateGrip,cMath_MatrixMul(bvrM,bvrAt),plateLongAxis,
+                    cMath_MatrixMul3x3(bvrM,bvrY),cVector3f(0),1109);
+            }
+        BunkerVRDogTagDisplayStep();   // R88l: the code shown on the held tag; release sound
+        if(mbBVRPhysicalRead && !mbIsRead && cLux_VR_PhysicallyHeldEntity(cLux_VR_GetEpoch(),mBaseObj.GetID()))
+        {
+            ++mlBVRHeldTicks;
+            cMatrixf bvrPose=mBaseObj.GetMatrix();
+            cVector3f bvrBack=cMath_MatrixMul3x3(bvrPose,cVector3f(0,-1,0));
+            cVector3f bvrReadAt=bvrPose.GetTranslation();
+            // R88l (audit 20): a *_withstring tag's plate is tilted ~17 deg in its model (DOGTAG_STRING_PLATE), so the
+            // entity -Y is not its back: use the live lp3 plate's back normal and centre, so the native 60 deg cone
+            // (|flip| > 120 deg) is measured on the plate the player turns. Plain tags keep their flat -Y.
+            cMeshEntity@ bvrTagMesh=mBaseObj.GetMeshEntity();
+            cSubMeshEntity@ bvrTagPlate=bvrTagMesh is null?null:bvrTagMesh.GetSubMeshEntityName("lp3");
+            if(bvrTagPlate !is null && bvrTagMesh.GetSubMeshEntityName("string") !is null)
+            {
+                cMatrixf bvrPlateM=bvrTagPlate.GetWorldMatrix();
+                bvrBack=cMath_MatrixMul3x3(bvrPlateM,cVector3f(-0.002,0.958,0.287))*-1.f;
+                bvrReadAt=cMath_MatrixMul(bvrPlateM,cVector3f(0,0.0085,-0.0053));
+            }
+            cVector3f bvrView=cLux_GetPlayer().GetCamera().GetPosition()-bvrReadAt;
+            if(bvrBack.SqrLength()>0 && bvrView.SqrLength()>0)
+            {
+                bvrBack.Normalize();bvrView.Normalize();
+                // Native ReadDogTag: |flip| > 120 deg, i.e. back within 60 deg.
+                bool turned=cMath_Vector3Dot(bvrBack,bvrView)>.5f;
+                uint64 hintEpoch=cLux_VR_GetEpoch();
+                tID hintOwner=mBaseObj.GetID();
+                cMeshEntity@ hintMesh=mBaseObj.GetMeshEntity();
+                tID hintTarget=hintMesh is null?tID_Invalid:hintMesh.GetID();
+                uint hintSide=cLux_VR_HandHoldsEntity(hintEpoch,0,hintOwner)?0:1;
+                iScrItemHandler_Interface@ hintHandler=null;
+                if(msNameID!="" && msCombination!="" && hintMesh !is null && cLux_VR_HandHoldsEntity(hintEpoch,hintSide,hintOwner))
+                    @hintHandler=cast<iScrItemHandler_Interface>(cLux_GetUserModuleFromID(eModuleType_Custom_ItemHandler));
+                if(turned)
+                {
+                    ++mlBVRRecordCount;
+                    _Global_OnItemRead();
+                    for(uint bvrSide=0;bvrSide<2;++bvrSide)
+                        if(cLux_VR_HandHoldsEntity(cLux_VR_GetEpoch(),bvrSide,mBaseObj.GetID()))
+                            cLux_VR_WeaponFeedback(cLux_VR_GetEpoch(),bvrSide,2);
+                }
+                if(hintHandler !is null && hintEpoch==cLux_VR_GetEpoch())
+                    hintHandler.BunkerVRHintOffer(afTimeStep,hintEpoch,hintSide,"dogtag_read",hintTarget,"",cVector3f_Zero,!turned,false,turned && mbIsRead);
+            }
+        }
+
+#endif
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnPostUpdate(float afTimeStep)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void ResetProperties()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void BeforeEntityDestruction()
+	{
+	}
+		
+	//------------------------------------------------------------
+	
+	void OnStartMove()
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnConnectionStateChange(iLuxEntity@ apEntity,int alState)
+	{
+	}
+	
+	//------------------------------------------------------------
+	
+	/*bool OnUpdateAutoSleep()
+	{
+		return true;
+	}*/
+		
+	//------------------------------------------------------------
+	
+	
+	/////////////////////////////////////////
+	// ACTIONS
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnSetActive(bool abX)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	void GiveDamage(iPhysicsBody@ apBodyHit, const cVector3f&in avOrigin, const cVector3f&in avHitPos, cLuxDamageProperties@ apDamageProps)
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnHealthChange()
+	{
+	}
+	//------------------------------------------------------------
+	
+	//NOTE: This is only useable if SetScriptCollisionCallbackActive is true
+	void OnPhysicsCollision(iPhysicsBody @apBody, iPhysicsBody @apCollideBody, cPhysicsContactData&in apContactData)
+	{
+	
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GENERAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	bool CanInteract(int alType, iPhysicsBody@ apBody)
+	{
+		//if(ToolHandler_GetPlayerCarriesHeavyTool()) return false;
+		
+		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
+
+		bool bCanInteract = (cLux_GetPlayer().GetCurrentStateName() == "State_InteractiveCutsceneAnimation") ? true : pCharBody.IsOnGround();
+		
+		return bCanInteract;
+	}
+	
+	//------------------------------------------------------------
+		
+	bool OnInteract(int alType, iPhysicsBody@ apBody, const cVector3f &in avFocusPos, const tString&in asData)
+	{	
+#if BUNKER_VR
+        uint64 bvrIntent=cLux_VR_GrabIntentForOwner(mBaseObj);
+        if(bvrIntent!=0)
+        {
+            // Physical inspection replaces the camera-locked read state.
+            if(!BunkerVRReadableCarryable() || apBody !is mBaseObj.GetMainBody())
+            {cLux_VR_CancelGrabIntent(bvrIntent);return false;}
+            bool bvrCarried=BunkerVRCarryReadable(bvrIntent,apBody);
+            if(bvrCarried)
+            {
+                // R88l: the native read's open sound (State_Interact_ReadDogTag SetupReading).
+                BunkerVRDogTagSound(msOpenSound);mbBVRTagWasHeld=true;
+                // R88l (audit 19): the map interact callback fires with this first accepted grab only; a physical
+                // regrab is ownership, not a new native interaction (as Prop_Readable's VR branch).
+                if(mBaseObj.HasPlayerInteractCallback()){mBaseObj.SetPlayerInteractCallback("",false);mBaseObj.SetSaveDataIsUpdated(true);}
+            }
+            return bvrCarried;
+        }
+#endif
+		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
+		if(pCharBody.IsOnGround() == false) return false;
+	
+		//////////////////////////////////
+		// Set up the created entity
+		if (mpOpenEntity is null)
+		{
+			cLux_GetCurrentMap().CreateEntity(GetBase().GetName() + "_open", msOpenEntityFile, cMatrixf_Identity, cVector3f(1));
+			@mpOpenEntity = cLux_GetCurrentMap().GetLatestEntity();
+			for (int i = 0; i < mpOpenEntity.GetBodyNum(); i++)
+			{
+				iPhysicsBody@ pBody = mpOpenEntity.GetBody(i);
+				pBody.SetCollideCharacter(false);
+				pBody.SetCollide(false);
+				pBody.SetCollideRagDoll(false);
+				pBody.SetMass(0);
+			}
+
+			mpOpenEntity.SetActive(false);
+			cLux_ToProp(mpOpenEntity).SetAllowMapTransfer(false);
+			
+			SetupReadableCode();
+		}
+
+		/////////////////////
+		// Fade fov		
+		cLux_GetPlayer().FadeCameraFOVTo(mfFOV, 1.0f);
+		
+		//////////////////////////////////
+		// Set up the created entity
+		cScript_RunGlobalFunc(mpOpenEntity.GetName(), "", "_Global_SetIsHudVersion");
+		mpOpenEntity.SetVarBool("IsHUDVersion", true);
+		
+		//////////////////////////////////
+		// Set up and call the interact state
+		cScript_SetGlobalArgID(0, mBaseObj.GetID()); //Object ID
+		cScript_SetGlobalArgInt(1, apBody.GetUniqueID()); //Body Id
+		cScript_SetGlobalArgVector3f(2, avFocusPos);//The grab postion
+		cScript_SetGlobalArgID(3, mpOpenEntity.GetID()); //Open entity object ID
+		
+		//Sketchbook_GetNoteData(msNameID, msTextCategory, msVoiceSubject, msFrontTextEntry, msBackTextEntry);
+		//Sketchbook_AddNoteByID(msNameID);
+
+		cScript_SetGlobalArgString(4, msTextCategory); //Contents categories
+		cScript_SetGlobalArgString(5, msFrontTextEntry); //Contents entries
+		cScript_SetGlobalArgString(6, msBackTextEntry); //Contents entries
+		cScript_SetGlobalArgString(7, ""); //Title (not used)
+
+		cScript_SetGlobalArgFloat(9, mfDistanceFromCamera); //Target prop distance from camera
+		cScript_SetGlobalArgFloat(10, mfYStartOffset); //Start offset along the camera's Y axis.
+		cScript_SetGlobalArgString(11, msOpenSound); //Sound played when interaction starts
+		cScript_SetGlobalArgString(12, msCloseSound); //Sound played when interaction ends
+		cScript_SetGlobalArgString(13, msCloseCallback); //Callback called when interaction ends.
+		cScript_SetGlobalArgString(14, msVoiceSubject); //Voice subject to play on interaction
+		cScript_SetGlobalArgString(15, msHighResMaterial); //High res material of the readable
+		cScript_SetGlobalArgFloat(16, mfNoteScale); // Allow tweaking of pop-up version
+		cScript_SetGlobalArgFloat(17, mfNoteYOffs); // Allow tweaking of pop-up version
+		
+		cScript_RunGlobalFunc("State_Interact_ReadDogTag", "", "SetupReading");
+		cLux_GetPlayer().ChangeState(ePlayerState_Custom_ReadDogTag);
+		
+		return false;
+	}
+	
+	void SetupReadableCode()
+	{
+		if (msCombination == "") return;
+		
+		cMeshEntity@ pMeshEnt = mpOpenEntity.GetMeshEntity();
+		if (pMeshEnt is null) return;
+		
+		cMesh@ pMesh = pMeshEnt.GetMesh();
+		for (int i = 0; i < 4; i++)
+		{
+			tString sDigit = cString_Sub(msCombination, i, 1);
+			Prop_SetCustomMaterial(mpOpenEntity.GetName(), "dogtag_number_0"+sDigit+".mat", "dogtag_number_p"+(i+1));
+		}
+	}
+	
+	//------------------------------------------------------------
+	
+	int GetInteractIconId(int alType, iPhysicsBody@ apBody)
+	{
+		return eCrossHairState_Read;
+	}
+	
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// GLOBAL
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+	
+	void OnReadableOpened()
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	void OnReadableClosed()
+	{
+		
+	}
+	
+	//------------------------------------------------------------
+	
+	// Callback from Readable state
+	void _Global_OnItemRead()
+	{
+		if(!mbIsRead)
+		{
+			if (msNameID != "" && msCombination != "") 
+			{
+				Sketchbook_AddCode(msNameID, msCombination);
+				//Hint_StopHint(0.1);
+				//Hint_ShowHint("Hints", "HintCodes");
+				Hint_StopHint();
+				Hint_ShowHint_Hold("Hints", "HintCodes", false, 1.5f, true, 10.f);
+			}
+				
+			////////////////////////////////
+			// Runs AddCode callback if it exists.
+			cLuxMap@ pMap = cLux_GetCurrentMap();
+			if(msAddCodeCallback != "" && pMap.ScriptPrepare("void " + msAddCodeCallback + "(const tString &in asEntity, const tString&in asNameID, const tString&in asCombination)"))
+			{
+				tString entityName = mBaseObj.GetName();
+				pMap.SetArgString(0, entityName);
+				pMap.SetArgString(1, msNameID);
+				pMap.SetArgString(2, msCombination);
+				pMap.ScriptExecute();
+			}
+		}
+		
+		mbIsRead = true;
+		bool bvrKeepPhysical=false;
+#if BUNKER_VR
+        bvrKeepPhysical=mbBVRPhysicalRead;
+        if(bvrKeepPhysical && !mBaseObj.Timer_Exists("BVR_DogTagRetire"))
+            mBaseObj.Timer_Add("BVR_DogTagRetire",.1f,"BunkerVRDogTagRetire");
+#endif
+		if(!bvrKeepPhysical)GetBase().SetActive(false);
+	}
+	
+	//------------------------------------------------------------
+
+	void _Global_GetItemRead()
+	{
+		cScript_SetGlobalReturnBool(mbIsRead);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetHasCode()
+	{
+		cScript_SetGlobalReturnBool((msNameID != "" && msCombination != ""));
+	}
+
+	//------------------------------------------------------------
+	
+	void _Global_SetCloseCallback()
+	{
+		msCloseCallback = cScript_GetGlobalArgString(0);
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetOpenEntityFile()
+	{
+		tString sNewEntityFile = cScript_GetGlobalArgString(0);
+		if (msOpenEntityFile == sNewEntityFile)
+			return;
+		
+		if (mpOpenEntity != null)
+		{
+			cLux_GetCurrentMap().DestroyEntity(mpOpenEntity);
+			@mpOpenEntity = null;
+		}
+		
+		msOpenEntityFile = sNewEntityFile;
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_GetCanBeHighlighted()
+	{
+		cScript_SetGlobalReturnBool(mbIsRead == false && mBaseObj.IsInteractedWith()==false && mbIsHudVersion==false);
+	}
+	
+	//------------------------------------------------------------
+	
+	
+	void _Global_SetIsHudVersion()
+	{
+		mbIsHudVersion = true;
+	}
+	
+	//------------------------------------------------------------
+	
+	void _Global_SetEntries()
+	{
+		msTextCategory = cScript_GetGlobalArgString(0);
+		msFrontTextEntry = cScript_GetGlobalArgString(1);
+		msBackTextEntry = cScript_GetGlobalArgString(2);
+		msTitleEntry = cScript_GetGlobalArgString(3);
+	}
+		
+	//------------------------------------------------------------
+	
+	void _Global_GetIsRandomizeable()
+	{
+		cScript_SetGlobalReturnBool(mbRandomizeable);
+	}
+		
+	//------------------------------------------------------------
+	
+	void _Global_SetCombination()
+	{
+		msCombination = cString_ToString(cScript_GetGlobalArgInt(0), 4);
+	}
+		
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// DEBUG
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	float DrawDebugOutput(cGuiSet @apSet,iFontData @apFont,float afStartY)
+	{
+		return afStartY;
+	}
+	
+	//------------------------------------------------------------
+	
+	/////////////////////////////////////////
+	// PROPERTIES
+	/////////////////////////////////////////
+	
+	//------------------------------------------------------------
+		
+	[nosave] tString msNameID;
+	[nosave] tString msTextCategory;
+	[nosave] tString msFrontTextEntry;
+	[nosave] tString msBackTextEntry;
+	[nosave] tString msTitleEntry;
+	[nosave] tString msVoiceSubject;
+	[nosave] float mfDistanceFromCamera;
+	[nosave] float mfYStartOffset;
+	[nosave] tString msOpenSound;
+	[nosave] tString msCloseSound;
+	[nosave] tString msPageTurnSound;
+	[nosave] tString msCloseCallback;
+	[nosave] tString msHighResMaterial;
+	[nosave] float mfNoteScale;
+	[nosave] float mfNoteYOffs;
+	[nosave] float mfFOV;
+	[nosave] iLuxEntity@ mpOpenEntity;
+	
+	[nosave] tString msAddCodeCallback;
+	[nosave] bool mbRandomizeable = false;
+	
+	tString msCombination;
+	
+	bool mbIsRead=false;
+	bool mbIsHudVersion=false;
+	
+	tString msOpenEntityFile;
+	
+	//------------------------------------------------------------
+	
+		
+}	

@@ -1,0 +1,223 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Entity>
+  <ModelData>
+    <Entities />
+    <Mesh Filename="entities/bunker/gameplay/trench_shotgun/trench_shotgun_body/trench_shotgun_rig.fbx">
+      <SubMesh ID="0" Name="m_Shotgun_Shell_02" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="320" Material="" Static="true" />
+      <SubMesh ID="1" Name="m_Shotgun_Shell_01" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="320" Material="" Static="true" />
+      <SubMesh ID="2" Name="m_Shotgun_Shell_Spent_01" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="560" Material="" Static="true" />
+      <SubMesh ID="3" Name="m_Trench_shotgun" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="10033" Material="" Static="true" />
+      <SubMesh ID="4" Name="m_Shotgun_Shell_Static" CreStamp="0" ModStamp="0" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" TriCount="320" Material="" Static="true" />
+    </Mesh>
+    <Bones>
+      <Bone ID="11" Name="Geo" />
+      <Bone ID="12" Name="m_Shotgun_Shell_02" />
+      <Bone ID="13" Name="m_Shotgun_Shell_Spent_01" />
+      <Bone ID="14" Name="m_Trench_shotgun" />
+      <Bone ID="15" Name="j_trench_shotgun" />
+      <Bone ID="16" Name="j_pump" />
+      <Bone ID="17" Name="j_trigger" />
+      <Bone ID="18" Name="j_pump_chamber" />
+      <Bone ID="19" Name="j_ring_stock" />
+      <Bone ID="20" Name="j_ring_front" />
+      <Bone ID="21" Name="j_chamber_box" />
+      <Bone ID="22" Name="j_chamber_shell_guard" />
+      <Bone ID="23" Name="j_shell_reload" />
+      <Bone ID="24" Name="j_shell_eject" />
+      <Bone ID="25" Name="j_hammer" />
+      <Bone ID="26" Name="m_Shotgun_Shell_01" />
+      <Bone ID="27" Name="m_Shotgun_Shell_Static" />
+    </Bones>
+    <Shapes>
+      <Shape ID="1000" Name="VR_ChamberBox_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1002" Name="VR_ShellGuard_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1004" Name="VR_Hammer_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1006" Name="VR_Pump_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1008" Name="VR_PumpChamber_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1010" Name="VR_FrontRing_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1012" Name="VR_StockRing_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1014" Name="VR_Frame_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="1016" Name="VR_Trigger_Construction" WorldPos="0 0 0" Rotation="0 0 0" Scale="0.001 0.001 0.001" RelativeTranslation="0 0 0" RelativeRotation="0 0 0" RelativeScale="1 1 1" ShapeType="Box" />
+      <Shape ID="31" Name="Body_BulletStart" CreStamp="1620048702" ModStamp="1620048735" WorldPos="-0.499788 0.0412961 5.92053e-11" Rotation="-0 3.14228 -0" Scale="0.005 0 0" RelativeTranslation="0 0 0" RelativeRotation="0 -1.5708 0" RelativeScale="1 1 1" ShapeType="Sphere" />
+    </Shapes>
+    <Bodies>
+      <Body ID="1001" Name="VR_ChamberBox" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.08" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="21" />
+        </Children>
+        <Shape ID="1000" />
+      </Body>
+      <Body ID="1003" Name="VR_ShellGuard" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.02" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="22" />
+        </Children>
+        <Shape ID="1002" />
+      </Body>
+      <Body ID="1005" Name="VR_Hammer" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.04" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="25" />
+        </Children>
+        <Shape ID="1004" />
+      </Body>
+      <Body ID="1007" Name="VR_Pump" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.3" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="16" />
+        </Children>
+        <Shape ID="1006" />
+      </Body>
+      <Body ID="1009" Name="VR_PumpChamber" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.15" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="18" />
+        </Children>
+        <Shape ID="1008" />
+      </Body>
+      <Body ID="1011" Name="VR_FrontRing" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.01" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="20" />
+        </Children>
+        <Shape ID="1010" />
+      </Body>
+      <Body ID="1013" Name="VR_StockRing" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.01" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="19" />
+        </Children>
+        <Shape ID="1012" />
+      </Body>
+      <Body ID="1015" Name="VR_Frame" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="2.98" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="15" />
+        </Children>
+        <Shape ID="1014" />
+      </Body>
+      <Body ID="1017" Name="VR_Trigger" CreStamp="0" ModStamp="1620048939" WorldPos="0 0 0" Rotation="0 0 0" Scale="1 1 1" Material="" Mass="0.01" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="true" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="false">
+        <Children>
+          <Child ID="17" />
+        </Children>
+        <Shape ID="1016" />
+      </Body>
+      <Body ID="34" Name="Body_BulletStart" CreStamp="0" ModStamp="1674557196" WorldPos="-0.499788 0.0412961 5.92053e-11" Rotation="0 -1.57011 0" Scale="1 1 1" Material="" Mass="0" AngularDamping="0.5" LinearDamping="0.1" MaxAngularSpeed="20" MaxLinearSpeed="20" BuoyancyDensityMul="1" BlocksSound="false" ContinuousCollision="false" CanAttachCharacter="false" PushedByCharacterGravity="false" CollideCharacter="false" CollideNonCharacter="false" Volatile="false" UseSurfaceEffects="false" HasGravity="false" BlocksLight="true">
+        <Shape ID="31" />
+      </Body>
+    </Bodies>
+    <Joints />
+    <Animations>
+      <Animation Name="shotgun_aim_idle" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_aim_idle.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_aim_idle_tr_idle_one_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_aim_idle_tr_idle_one_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_aim_idle_tr_idle_two_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_aim_idle_tr_idle_two_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_check_ammo_close" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_check_ammo_close.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_check_ammo_idle" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_check_ammo_idle.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_check_ammo_pump_tr_aim_idle" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_check_ammo_pump_tr_aim_idle.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_check_ammo_pump_tr_idle_two_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_check_ammo_pump_tr_idle_two_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_check_ammo_start" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_check_ammo_start.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_check_ammo_tr_idle_one_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_check_ammo_tr_idle_one_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_equip_one_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_equip_one_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_equip_two_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_equip_two_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_fire_empty" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_fire_empty.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_fire_shell_01" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_fire_shell_01.fbx" Layer="Default" Speed="1">
+        <Event Name="HideShell" Time="0" Direction="Forward" Type="Message" DestSocket="" Value="9" />
+        <Event Name="ShowShell" Time="0.45" Direction="Forward" Type="Message" DestSocket="" Value="10" />
+        <Event Name="HideShell" Time="0.853" Direction="Forward" Type="Message" DestSocket="" Value="9" />
+        <Event Name="HammerReset" Time="0.853" Direction="Forward" Type="Message" DestSocket="" Value="11" />
+        <Event Name="PumpAction" Time="0.852803" Direction="Forward" Type="Message" DestSocket="" Value="12" />
+        <Event Name="FeedNewShell" Time="0.449557" Direction="Forward" Type="Message" DestSocket="" Value="13" />
+      </Animation>
+      <Animation Name="shotgun_fire_shell_02" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_fire_shell_02.fbx" Layer="Default" Speed="1">
+        <Event Name="HideShell" Time="0" Direction="Forward" Type="Message" DestSocket="" Value="9" />
+        <Event Name="ShowShell" Time="0.45" Direction="Forward" Type="Message" DestSocket="" Value="10" />
+        <Event Name="HideShell" Time="0.853" Direction="Forward" Type="Message" DestSocket="" Value="9" />
+        <Event Name="HammerReset" Time="0.853" Direction="Forward" Type="Message" DestSocket="" Value="11" />
+        <Event Name="PumpAction" Time="0.852803" Direction="Forward" Type="Message" DestSocket="" Value="12" />
+        <Event Name="FeedNewShell" Time="0.449557" Direction="Forward" Type="Message" DestSocket="" Value="13" />
+      </Animation>
+      <Animation Name="shotgun_fire_shell_03" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_fire_shell_03.fbx" Layer="Default" Speed="1">
+        <Event Name="HideShell" Time="0" Direction="Forward" Type="Message" DestSocket="" Value="9" />
+        <Event Name="ShowShell" Time="0.45" Direction="Forward" Type="Message" DestSocket="" Value="10" />
+        <Event Name="HideShell" Time="0.853" Direction="Forward" Type="Message" DestSocket="" Value="9" />
+        <Event Name="HammerReset" Time="0.853" Direction="Forward" Type="Message" DestSocket="" Value="11" />
+        <Event Name="PumpAction" Time="0.852803" Direction="Forward" Type="Message" DestSocket="" Value="12" />
+        <Event Name="FeedNewShell" Time="0.449557" Direction="Forward" Type="Message" DestSocket="" Value="13" />
+      </Animation>
+      <Animation Name="shotgun_idle_one_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_one_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_one_handed_tr_aim_idle" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_one_handed_tr_aim_idle.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_one_handed_tr_reload" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_one_handed_tr_reload.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_two_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_two_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_two_handed_arm" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_two_handed_arm.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_two_handed_tr_aim_idle" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_two_handed_tr_aim_idle.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_two_handed_tr_reload" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_two_handed_tr_reload.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_reload" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_reload.fbx" Layer="Default" Speed="1">
+        <Event Name="ReloadEnd" Time="1.234" Direction="Forward" Type="Message" DestSocket="" Value="3" />
+        <Event Name="ShowReloadBullet" Time="0.0695082" Direction="Forward" Type="Message" DestSocket="" Value="7" />
+        <Event Name="HideReloadBullet" Time="0.537287" Direction="Forward" Type="Message" DestSocket="" Value="8" />
+      </Animation>
+      <Animation Name="shotgun_unequip_one_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_unequip_one_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_unequip_two_handed" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_unequip_two_handed.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_idle_one_handed_tr_check_ammo" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_idle_one_handed_tr_check_ammo.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_reload_end" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_reload_end.fbx" Layer="Default" Speed="1" />
+      <Animation Name="shotgun_reload_end_pump_tr_check_ammo" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_reload_end_pump_tr_check_ammo.fbx" Layer="Default" Speed="1">
+        <Event Name="PumpAction" Time="0.803902" Direction="Forward" Type="Message" DestSocket="" Value="12" />
+        <Event Name="FeedNewShell" Time="0.0988983" Direction="Forward" Type="Message" DestSocket="" Value="13" />
+      </Animation>
+      <Animation Name="shotgun_reload_start" File="entities/bunker/gameplay/trench_shotgun/animations/shotgun_reload_start.fbx" Layer="Default" Speed="1" />
+    </Animations>
+    <ProcAnimations />
+  </ModelData>
+  <UserDefinedVariables EntityType="Prop_Pickup">
+    <Var ObjectId="4294967295" Name="Health" Value="1.0" />
+    <Var ObjectId="4294967295" Name="Toughness" Value="0" />
+    <Var ObjectId="4294967295" Name="MaxInteractDistance" Value="0" />
+    <Var ObjectId="4294967295" Name="EventTag" Value="" />
+    <Var ObjectId="4294967295" Name="ShowHints" Value="true" />
+    <Var ObjectId="4294967295" Name="LifeLength" Value="0" />
+    <Var ObjectId="4294967295" Name="DissolveDuringLifeDecrease" Value="true" />
+    <Var ObjectId="4294967295" Name="QuickSave" Value="false" />
+    <Var ObjectId="4294967295" Name="FullGameSave" Value="false" />
+    <Var ObjectId="4294967295" Name="AllowMapTransfer" Value="false" />
+    <Var ObjectId="4294967295" Name="BlocksLineOfSight" Value="MaterialBased" />
+    <Var ObjectId="4294967295" Name="MainPhysicsBody" Value="VR_Frame" />
+    <Var ObjectId="4294967295" Name="NoGravityWhenUnderwater" Value="false" />
+    <Var ObjectId="4294967295" Name="DisableFreezeAtStart" Value="true" />
+    <Var ObjectId="4294967295" Name="CustomScriptFile" Value="custom/props/Prop_Shotgun.hps" />
+    <Var ObjectId="4294967295" Name="CustomScriptClass" Value="cScrPropShotgun" />
+    <Var ObjectId="4294967295" Name="ShowMesh" Value="false" />
+    <Var ObjectId="4294967295" Name="DissolveOnDestruction" Value="false" />
+    <Var ObjectId="4294967295" Name="DissolveTime" Value="1.0" />
+    <Var ObjectId="4294967295" Name="RandomizeAnimationStart" Value="false" />
+    <Var ObjectId="4294967295" Name="RootMotionBone" Value="" />
+    <Var ObjectId="4294967295" Name="EffectsOnSound" Value="" />
+    <Var ObjectId="4294967295" Name="EffectsOffSound" Value="" />
+    <Var ObjectId="4294967295" Name="EffectsOnTime" Value="0.5" />
+    <Var ObjectId="4294967295" Name="EffectsOffTime" Value="0.5" />
+    <Var ObjectId="4294967295" Name="StaticMoveCheckCollision" Value="false" />
+    <Var ObjectId="4294967295" Name="StaticMoveStartSound" Value="" />
+    <Var ObjectId="4294967295" Name="StaticMoveStopSound" Value="" />
+    <Var ObjectId="4294967295" Name="StaticMoveLoopSound" Value="" />
+    <Var ObjectId="4294967295" Name="StaticMoveLoopSoundFade" Value="true" />
+    <Var ObjectId="4294967295" Name="BreakActive" Value="false" />
+    <Var ObjectId="4294967295" Name="CustomBreakBehaviour" Value="false" />
+    <Var ObjectId="4294967295" Name="BreakOnlyOnMainBody" Value="false" />
+    <Var ObjectId="4294967295" Name="BreakDestroyJoints" Value="false" />
+    <Var ObjectId="4294967295" Name="BreakMinEnergy" Value="100" />
+    <Var ObjectId="4294967295" Name="BreakEntity" Value="" />
+    <Var ObjectId="4294967295" Name="BreakEntityAlignBody" Value="" />
+    <Var ObjectId="4294967295" Name="BreakSound" Value="" />
+    <Var ObjectId="4294967295" Name="BreakAIEventSoundRadius" Value="12" />
+    <Var ObjectId="4294967295" Name="BreakAIEventSoundPrio" Value="4" />
+    <Var ObjectId="4294967295" Name="BreakParticleSystem" Value="" />
+    <Var ObjectId="4294967295" Name="BreakImpulse" Value="4" />
+    <Var ObjectId="4294967295" Name="ItemType" Value="Shotgun" />
+    <Var ObjectId="4294967295" Name="ContentSubType" Value="" />
+    <Var ObjectId="4294967295" Name="ContentLevel" Value="-1" />
+    <Var ObjectId="4294967295" Name="ContentColor" Value="0 0 0 0" />
+    <Var ObjectId="4294967295" Name="OnlyNeedOne" Value="true" />
+    <Var ObjectId="4294967295" Name="PutAwayAfter" Value="true" />
+    <Var ObjectId="4294967295" Name="AnimationName" Value="shotgun" />
+    <Var ObjectId="4294967295" Name="PickupSound" Value="" />
+    <Var ObjectId="4294967295" Name="IsRatFood" Value="false" />
+    <Var ObjectId="4294967295" Name="AttractEnabled" Value="true" />
+    <Var ObjectId="4294967295" Name="AttractDistance" Value="5" />
+    <Var ObjectId="4294967295" Name="LifeTime" Value="-1" />
+    <Var ObjectId="4294967295" Name="FeedingSlotsCount" Value="2" />
+    <Var ObjectId="4294967295" Name="Priority" Value="0" />
+    <Var ObjectId="4294967295" Name="UseFullnessAnimation" Value="false" />
+  </UserDefinedVariables>
+</Entity>

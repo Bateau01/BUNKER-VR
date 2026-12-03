@@ -1,0 +1,16 @@
+<Material>
+    <Main Type="translucent" DepthTest="true" ForceFullScaleTextures="false" UVSubDivs="1 1" UseAlpha="false" PhysicsMaterial="Default" BlendMode="Add" />
+    <TextureUnits>
+        <Diffuse MipMaps="true" Compress="false" File="entities/bunker_vr/hud/vr_pour_preview.tga" Type="2D" Wrap="Clamp" AnimMode="None" AnimFrameTime="0" AnimStartTime="0" />
+    </TextureUnits>
+    <SpecificVariables>
+        <Var Name="Refraction" Value="false" />
+        <Var Name="RimLightMul" Value="0" />
+        <Var Name="AffectedByLightLevel" Value="false" />
+        <Var Name="FogWeight" Value="0" />
+        <Var Name="AngleFadeActive" Value="false" />
+        <Var Name="SwayActive" Value="false" />
+        <Var Name="AffectedByDepthOfField" Value="false" />
+        <Var Name="SoftParticleActive" Value="false" />
+    </SpecificVariables>
+</Material>
