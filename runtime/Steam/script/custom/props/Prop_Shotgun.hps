@@ -1030,7 +1030,9 @@ class cScrPropShotgun : cScrPropWeapon_Base
             cLux_VR_AmmoInspection(epoch,side,target,true,inspect?mlMagazineCount+(mbChamberedShell?1:0):-1,
                 inspect?ItemType_GetCountInInventory("ShotgunAmmunition"):0);
         mbBVRInspectShown=inspect;
-        handler.BunkerVRHintOffer(dt,epoch,side,"shotgun_rack",target,"j_pump",cVector3f_Zero,
+        // R88ad (user on R26MV: "the pump slide didn't pulse when the message to pull and push the slide appeared"): the
+        // lesson now pulses the slide itself (hint_shotgun_pump.msh, the j_pump-weighted part of the trench shotgun).
+        handler.BunkerVRHintRigidPart(dt,cLux_GetCurrentMap(),epoch,side,"shotgun_rack",target,"shotgun_pump",
             mlMagazineCount>0 && !mbChamberedShell,held,racked);
         // R88l (finding 8): the load hint only where loading is accepted (a gun hand holds it).
         bool load=cLux_VR_GunPhysicalHand(epoch,1)<2 && mlMagazineCount>=0 && mlMagazineCount<glShotgun_MagazineCapacity &&

@@ -34,8 +34,13 @@ enum class HandTool : unsigned {Free,Revolver,Shotgun,RevolverRound,ShotgunRound
     // R29 (user on 1327: "There's no native hand pose nor anchoring for the
     // meat item. Also, it appeared next to me, floating in the air"): the meat
     // chunk (PlayerState_UsingMeat) in Henri's own hold, tool_meat_idle.
-    Meat,FuseTurn,RabbitDoll};
-inline constexpr unsigned handToolLast=static_cast<unsigned>(HandTool::RabbitDoll);
+    Meat,FuseTurn,RabbitDoll,
+    // R88ad physical ladders (user 2026-12-05): a hand gripping a ladder rail, drawn pinned at its grab point in
+    // Henri's own rail hold (climb_idle_left at 0 s, each arm's own curve; no mirroring).
+    LadderRailLeft,LadderRailRight};
+inline constexpr unsigned handToolLast=static_cast<unsigned>(HandTool::LadderRailRight);
+// Scripts publish raw tool numbers (physical_ladder_patches.py uses 52/53).
+static_assert(static_cast<unsigned>(HandTool::LadderRailLeft)==52&&static_cast<unsigned>(HandTool::LadderRailRight)==53);
 // Tools drawn with a custom authored pose (mechanism_grip.h), else -1. The
 // medkit cork: natively Henri flicks it off and never holds it, so his clip
 // at 4 s showed no hold; the cork pinch is authored on the real cork size.
@@ -74,6 +79,8 @@ inline const char* fireToolClip(HandTool tool,unsigned& clipSide,float& time){
     case HandTool::FuelLid:clipSide=0;return "tool_fuel_focus_idle_larm";
     case HandTool::Meat:return "tool_meat_idle";
     case HandTool::RabbitDoll:return "tool_rabbit_idle";
+    case HandTool::LadderRailLeft:clipSide=0;return "climb_idle_left_larm";
+    case HandTool::LadderRailRight:return "climb_idle_left_rarm";
     default:return nullptr;
     }
 }

@@ -4,6 +4,19 @@
 #include <cstdint>
 namespace bvr {
 struct PanelPoint {float x=.5f,y=.5f;};
+// R88ad ultrawide (user: "proper ultrawide support for all of its 2D features"): the flat panel keeps the
+// 16:9 panel's HEIGHT (2.4 m wide x 1.35 m) on wider desktops, so menus, loading screens, the journal and
+// panel cutscenes keep their text size at 21:9 instead of shrinking to 74%. The width grows with the
+// aspect up to 3.24 m (aspect 2.4, covers 21:9 = 2.33-2.39); wider desktops (32:9) keep that width and
+// lose height (text 0.67x instead of 0.5x). Narrower than 16:9 is unchanged (2.4 m wide, taller).
+// Shared by XrRuntime's quad and the pointer ray so the two rectangles always agree.
+struct PanelSize {float width,height;};
+inline PanelSize panelSize(float aspect) {
+    if(!std::isfinite(aspect)||aspect<.1f)aspect=.1f;
+    constexpr float base=2.4f,baseHeight=2.4f*9.f/16.f,maxWidth=baseHeight*2.4f;
+    const float width=std::fmin(std::fmax(base,baseHeight*aspect),maxWidth);
+    return {width,width/aspect};
+}
 // Same view-space metre rectangle as XrRuntime's quad, top-left UV origin.
 inline bool panelRay(const Matrix& head,const Matrix& aim,float distance,float aspect,PanelPoint& uv) {
     if(!rigidMatrix(head)||!rigidMatrix(aim)||!std::isfinite(distance)||distance<.75f||distance>4.f||
@@ -14,7 +27,8 @@ inline bool panelRay(const Matrix& head,const Matrix& aim,float distance,float a
     const float t=(-distance-local.m[11])/dz;
     if(!std::isfinite(t)||t<0||t>10)return false;
     const float x=local.m[3]-t*local.m[2],y=local.m[7]-t*local.m[6];
-    PanelPoint p{.5f+x/2.4f,.5f-y/(2.4f/aspect)};
+    const PanelSize size=panelSize(aspect);
+    PanelPoint p{.5f+x/size.width,.5f-y/size.height};
     if(!std::isfinite(p.x)||!std::isfinite(p.y)||p.x<0||p.x>1||p.y<0||p.y>1)return false;
     uv=p;return true;
 }

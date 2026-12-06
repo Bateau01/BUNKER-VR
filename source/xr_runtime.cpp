@@ -2,6 +2,7 @@
 #include "xr_runtime.h"
 #include "xr_frame_waiter.h"
 #include "xr_extensions.h"
+#include "panel_pointer.h"
 #include <new>
 #include <algorithm>
 #include <cmath>
@@ -165,7 +166,10 @@ bool XrRuntime::initialize(const std::wstring& loaderPath,LogFunction logger) {
     for(int64_t candidate : {int64_t(0x8C43),int64_t(0x8058)}) if(std::find(formats.begin(),formats.end(),candidate)!=formats.end()) {format=candidate;break;}
     if(!format) {log("No compatible color format");shutdown();return false;}
     for(unsigned i=0;i<2;++i) if(!createSwapchain(eyes[i],views[i].recommendedImageRectWidth,views[i].recommendedImageRectHeight,format)) {shutdown();return false;}
-    if(!createSwapchain(panel,2048,2048,format)) {shutdown();return false;}
+    // R88ad ultrawide: 3072x1536 (was 2048x2048, about the same memory). The desktop backbuffer is blitted (linear,
+    // no mips) into it, so a 3440-wide 21:9 desktop was squeezed 1.68:1 horizontally and thin glyphs aliased;
+    // now 1.12:1 (2560x1440: magnified). Heights up to 1536 are not reduced. A 5120-wide 32:9 desktop is 1.67:1.
+    if(!createSwapchain(panel,3072,1536,format)) {shutdown();return false;}
     gen(1,&destinationFramebuffer);
     if(!destinationFramebuffer) {shutdown();return false;}
     if(handExtension) {
@@ -407,7 +411,8 @@ bool XrRuntime::endFrame(bool stereo) {
     const auto& q=quad.pose.orientation;
     quad.pose.position.x-=panelDistance*2.f*q.w*q.y;
     quad.pose.position.z-=panelDistance*(1.f-2.f*q.y*q.y);
-    quad.size={2.4f,2.4f/std::max(panelAspect,.1f)};
+    const PanelSize panelMetresWide=panelSize(panelAspect);   // R88ad: shared with panelRay (ultrawide keeps the height)
+    quad.size={panelMetresWide.width,panelMetresWide.height};
     quad.subImage={panel.handle,{{0,0},{panel.width,panel.height}},0};
     const XrCompositionLayerBaseHeader* layer=nullptr;
     if(frameState.shouldRender && stereo && validViews && eyes[0].copied && eyes[1].copied) {

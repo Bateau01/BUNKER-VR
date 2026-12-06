@@ -32,11 +32,25 @@ public:
         const bool jumped=!changed&&horizontal(head,lastHead)>.5f;
         if(headJump)*headJump=jumped;
         bool discontinuity=changed||now<lastTime||now-lastTime>100||jumped||(!changed&&scale!=lastScale);
+        const uint64_t previousFrame=lastSample;
         pending=false;epoch=world;generation=input;lastSample=frame;
         lastTime=now;lastHead=head;lastScale=scale;haveSample=true;
         Vec3 residual{head.x-reference.x,0,head.z-reference.z};
         if(!permitted||suspended||discontinuity) {
             neutral=residual;suspended=!permitted;return false;
+        }
+        // R88af (user on 1937: "my VR camera viewpoint sometimes becoming displaced from Henri's body ... multiple
+        // times throughout playthrough ... fixed when I recenter"): the baseline taken at a resume (after a ladder,
+        // cutscene, crawl, hiding, a hold, a tracking jump) used to stay for good, so the view sat that far from
+        // Henri's head and he met walls before the view did. It is now walked off at neutralDecay real metres per
+        // second: Henri's body slides under the unchanged view through the same collision-fitted move as a step,
+        // below the 0.25 m/s walk-animation gate, so a resume never lurches the body. Time is the sample's display
+        // time (ns, `frame`), not the 16 ms-granular tick, so each step is exact (2.5 mm per 1/60 s).
+        if(neutral.x!=0.f||neutral.z!=0.f) {
+            const double seconds=std::min(double(frame-previousFrame)*1e-9,.1);
+            const float length=horizontal(neutral,{}),step=neutralDecay*float(seconds);
+            if(!(length>step))neutral={};
+            else {const float keep=(length-step)/length;neutral.x*=keep;neutral.z*=keep;}
         }
         Vec3 local{residual.x-neutral.x,0,residual.z-neutral.z};
         float distance=horizontal(local,{});
@@ -63,6 +77,7 @@ public:
                        (pendingBasis.m[2]*accepted.x+pendingBasis.m[10]*accepted.z)/pendingScale};
         return finite(acceptedLocal);
     }
+    static constexpr float neutralDecay=.15f;   // real m/s; see sample()
     void suspend() {pending=false;suspended=true;}
     void reset() {const auto sequence=serial;*this=RoomscaleRequest{};serial=sequence;}
 private:

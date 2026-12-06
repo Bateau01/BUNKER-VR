@@ -11991,6 +11991,18 @@ bool nativeAnalogRolesIdle(unsigned side) {
     return !held.body&&!held.releasePending&&!heldGrips.at(side)&&!releaseRequests[side]&&
         (!state||!nativePhysicalMechanismBusy139(state->epoch,side));
 }
+// R88ad (holdfreezesuspend :hf-box:emptyhand, 1928/1929: "Neutral barrier waiting (private): side=0 squeeze=1.00
+// held=0 why=0x2"): an empty closed grip counts as neutral after a transition (script_bridge emptyGripNeutral), but
+// nativeAnalogRolesIdle also refuses for every SETTLED grab owner, so a gun kept in the other hand made the empty
+// fist block world interaction until it opened. For that question only, a settled owner of the other hand is not an
+// action of this hand; transactions in progress (reservation, pending release, cleanup) still refuse.
+bool nativeAnalogRolesIdleForEmptyGrip(unsigned side) {
+    if(side>1||physicsDepth||destructionDepth||grabIntent.busy()||
+       grabOwnerPreparation.reservation||weaponPickupConstruction.token||!grabOwners.idleFor(side))return false;
+    const auto& held=gameplayHolds[side];const auto* state=scriptLifecycle();
+    return !held.body&&!held.releasePending&&!heldGrips.at(side)&&!releaseRequests[side]&&
+        (!state||!nativePhysicalMechanismBusy139(state->epoch,side));
+}
 bool nativeHandHoldsEntity(uint64_t epoch,unsigned side,const EntityIdentity* entity) {
     EntityIdentity held;
     return entity&&nativeHeldEntityIdentity(epoch,side,held)&&held==*entity;

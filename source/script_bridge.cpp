@@ -207,6 +207,14 @@ MenuPress crouchPress;
 HeldButtons heldButtons;
 WeaponButtonContext weaponSecondary;
 DigitalBindings digitalBindings;
+StickChord stickChord;   // R88ad: both stick clicks = Pause (filters the stick sources before the bindings)
+// One filtered sample of the controller sources for the bindings; the chord is bypassed while a
+// remap capture listens (a stick click binds without the hold-back).
+template<class XR> DigitalSources chordedSources(const XR& xr,int64_t prediction,bool focused){
+    auto s=digitalSources(xr);
+    stickChord.filter(prediction,!focused||digitalBindings.state()!=DigitalBindings::Idle,s);
+    return s;
+}
 CameraCenter cameraCenter,menuCenter;
 CenterGrip centeredGrips[2];
 MenuPress centerCameraPress;
@@ -516,11 +524,26 @@ bool analogRolesIdle(unsigned side){
 static bool emptyGripNeutral(unsigned side){
     if(side>1||currentExecution)return false;
     if(nativeHeldGripTicket(lifecycle.epoch,side))return true;
-    if(!nativeAnalogRolesIdle(side)||!nativePresenterAnalogRolesIdle(side)||
+    if(!nativeAnalogRolesIdleForEmptyGrip(side)||!nativePresenterAnalogRolesIdle(side)||
        panelPointers[side].ownsGesture()||privatePanelPointer.ownsGesture())return false;
     if(roundSourceOffers[0].token||roundSourceOffers[1].token||cordFrame.held||cylinderTurn.holding()||
        pinInputState.valid||flareInputState.valid||healthLidInputState.valid)return false;
     return toolFrames[side].kind==0;
+}
+// R88ad (holdfreezesuspend :hf-box:emptyhand on 1928: after the item box closed, an empty left hand still squeezing
+// kept world interaction off): which emptyGripNeutral term refuses, as a bit mask (bounded log in the barrier wait).
+static unsigned emptyGripNeutralWhy(unsigned side){
+    if(side>1)return 1u<<31;
+    unsigned why=0;
+    if(currentExecution)why|=1;
+    if(!nativeAnalogRolesIdleForEmptyGrip(side))why|=2;
+    if(!nativePresenterAnalogRolesIdle(side))why|=4;
+    if(panelPointers[side].ownsGesture()||privatePanelPointer.ownsGesture())why|=8;
+    if(roundSourceOffers[0].token||roundSourceOffers[1].token)why|=16;
+    if(cordFrame.held||cylinderTurn.holding())why|=32;
+    if(pinInputState.valid||flareInputState.valid||healthLidInputState.valid)why|=64;
+    if(toolFrames[side].kind!=0)why|=128u|(toolFrames[side].kind<<8);
+    return why;
 }
 bool configureVisualComfort(unsigned mask) {
     if(!allowed()||mask>0x3fffff)return false;
@@ -2044,6 +2067,16 @@ bool samplePhysicalSourceInput(bool beforePhysics=false) {
     if(valid){
         sampleHoldFreeze(true,interactionBefore946);
         bvr_observe_neutral(&lifecycle,true,restoreNeutral325);
+        // R88ad: as the headset path's "Neutral barrier waiting" (bounded: from 1 s, one line per 2 s, 16 lines).
+        {static uint64_t since=0,last=0;static unsigned reports=0;
+         if(lifecycle.input_neutral_required&&bvr_simulation_enabled(&lifecycle)&&!lifecycle.inventory){
+             if(!since)since=now;
+             if(now-since>=1000&&now-last>=2000&&reports<16&&log){++reports;last=now;
+                 for(unsigned side=0;side<2;++side)
+                     log("Neutral barrier waiting (private): side=%u ms=%llu squeeze=%.2f held=%llu resuming=%d why=0x%x retained/presenter see bit 4",
+                         side,static_cast<unsigned long long>(now-since),source.squeeze[side],
+                         static_cast<unsigned long long>(nativeHeldGripTicket(lifecycle.epoch,side)),int(holdFreezeResuming(side)),emptyGripNeutralWhy(side));}
+         } else since=0;}
         const float resumeRaw[2]{source.tracked[0]?source.squeeze[0]:NAN,source.tracked[1]?source.squeeze[1]:NAN};
         observeHoldFreezeResume(resumeRaw);
     }
@@ -2113,8 +2146,11 @@ bool samplePhysicalSourceInput(bool beforePhysics=false) {
     }
     const auto sourceStart131=GetTickCount64();
     const auto fineSampleStart120=nativeFineCylinderDiagnostic119()?sourceStart131:0;
-    digitalBindings.sample(lifecycle.epoch,frame.inputGeneration(),frame.displayTime(),GetTickCount64(),
-        true,0,digitalSources(frame)); // Explicit private frame, not physical-controller evidence.
+    // R88ag (pausechord at 120 Hz: this private frame re-sampled the bindings on the update between two fixture calls,
+    // overwriting the sources the gated panel probe owns): the probe, when enabled, is the only digital source.
+    if(!digitalBindingProbeEnabled)
+        digitalBindings.sample(lifecycle.epoch,frame.inputGeneration(),frame.displayTime(),GetTickCount64(),
+            true,0,chordedSources(frame,frame.displayTime(),true)); // Explicit private frame, not physical-controller evidence.
     sampleHandReset(frame,interaction(),secondarySide255==0);
     // The private replay supplies positions in map coordinates. Its simulated
     // tracking origin is at the current head, so scale a hand's displacement
@@ -4602,7 +4638,23 @@ bool setHandTool(uint64_t token,unsigned side,unsigned kind) {
     const auto& current=toolFrames[side];
     if(kind==0&&current.kind!=0&&current.epoch==token&&current.generation==controllerGeneration&&
        current.sample==toolPublicationSample)return true;
+    // R88ad (ladderphysical 1932: the rail hold read back 0 on 6 of 14 climbing samples): the ladder state and the item
+    // handler publish in different controller samples, so the item handler's generic 0 for an empty hand cleared the rail
+    // hold between the ladder's own publications. A rail hold younger than 50 ms is kept against a generic 0; the ladder
+    // ends it with VR_ReleaseHandTool (releaseHandTool below); a stopped publisher still expires (toolFrameLive).
+    const bool rail=current.kind==static_cast<unsigned>(HandTool::LadderRailLeft)||current.kind==static_cast<unsigned>(HandTool::LadderRailRight);
+    if(kind==0&&rail&&current.epoch==token&&current.generation==controllerGeneration){
+        const auto now=GetTickCount64();
+        if(now>=current.stamp&&now-current.stamp<=50)return true;
+    }
     toolFrames[side]={kind,token,controllerGeneration,GetTickCount64(),toolPublicationSample};return true;
+}
+// R88ad: the publisher of `kind` ends it on that hand (other tools on the hand are left alone).
+bool releaseHandTool(uint64_t token,unsigned side,unsigned kind) {
+    if(!allowed()||token!=lifecycle.epoch||side>1||!kind)return false;
+    auto& current=toolFrames[side];
+    if(current.kind!=kind||current.epoch!=token)return false;
+    current={0,token,controllerGeneration,GetTickCount64(),toolPublicationSample};return true;
 }
 bool roundInsertionReady(uint64_t token,uint64_t ticket,unsigned kind,unsigned chamber,bool eligible,const Matrix* target) {
     if(!target||!interaction()||token!=lifecycle.epoch||!ticket)return false;
@@ -5323,7 +5375,27 @@ bool lanternCordBone(uint64_t token,const EntityIdentity* owner,unsigned index,M
        cordFrame.owner!=*owner||now<cordFrame.stamp||now-cordFrame.stamp>100)return false;
     *out=cordFrame.local[index];return true;
 }
-bool consumeMenuPress(){return allowed()&&menuPress.consume(lifecycle.epoch,GetTickCount64());}
+// R88ag: any accepted controller Pause (the routed button, slot 0, or the both-stick chord, slot 1) retires the pause
+// lesson (pause_button / pause_chord); chordPause notes which (logged).
+uint64_t pauseLessonEpoch=0;bool chordPause=false;
+bool consumeMenuPress(){
+    if(!allowed())return false;
+    unsigned slots=0;
+    const bool accepted=menuPress.consume(lifecycle.epoch,GetTickCount64(),&slots);
+    if(accepted){pauseLessonEpoch=lifecycle.epoch;chordPause=(slots&2u)!=0;}
+    return accepted;
+}
+bool pauseLessonAccepted(){return allowed()&&pauseLessonEpoch&&pauseLessonEpoch==lifecycle.epoch;}
+bool pauseLessonByChord(){return allowed()&&chordPause;}
+void consumePauseLesson(){pauseLessonEpoch=0;}
+// R88ag (user decision "Bound check only"): the routed Pause role has a physical source on this controller (OpenXR
+// reports the bound action active). False: no usable pause button, so the pause_chord lesson is offered.
+bool pauseButtonBound(){
+    if(!allowed()||!digitalBindings.ready())return true;   // unknown: never offer
+    const unsigned source=digitalBindings.routedSource(DigitalBindings::Pause,false);
+    return source<DigitalSources::Count&&digitalBindings.available(source);
+}
+bool pauseBindingKnown(){return allowed()&&digitalBindings.ready();}
 // Private background-test press for prompts that wait for a VR Confirm while
 // no map script runs (the post-load "last time on" screen). Injected at the
 // consume boundary, as the C1 item-box jump press; background tests only.
@@ -5569,6 +5641,8 @@ unsigned controllerLessonRole(unsigned id){
     case Id::RunButton:case Id::RunToggleButton:return DigitalBindings::Secondary;
     case Id::HolsterPlace:return DigitalBindings::Primary;
     case Id::CenterButton:return DigitalBindings::CenterCamera;   // R88s
+    case Id::PauseChord:return DigitalBindings::Pause;             // R88ag (the source is the left stick, see below)
+    case Id::PauseButton:return DigitalBindings::Pause;            // R88ag: the routed Pause button itself
     default:return DigitalBindings::Roles;
     }
 }
@@ -5576,6 +5650,8 @@ unsigned controllerLessonRole(unsigned id){
 // confirms on the unrouted Primary (stepHolsterPlacement's confirm signal);
 // every other lesson uses the routing of its consumer.
 unsigned controllerLessonSource(unsigned id){
+    // R88ag: the chord has no role; the lesson sits on the left thumbstick (DigitalSources::handSources[0][0]).
+    if(static_cast<interaction_hint::Id>(id)==interaction_hint::Id::PauseChord)return DigitalSources::handSources[0][0];
     const bool placement=static_cast<interaction_hint::Id>(id)==interaction_hint::Id::HolsterPlace;
     return digitalBindings.routedSource(controllerLessonRole(id),hintLeftRevolver&&!placement);
 }
@@ -5691,6 +5767,12 @@ bool consumeLadderCenterImpl(uint64_t epoch){
     ladderCenter.pending=false;
     static unsigned reports=0;if(reports<24){++reports;log("Ladder climb: room-scale offset re-centred horizontally");}
     return true;
+}
+// R88ae: ladder updates arrived within the last 300 ms (the player is in the native ladder state).
+bool ladderActiveImpl(uint64_t epoch){
+    if(!allowed()||ladderCenter.epoch!=epoch||epoch!=lifecycle.epoch||!ladderCenter.last)return false;
+    const auto now=GetTickCount64();
+    return now>=ladderCenter.last&&now-ladderCenter.last<=300;
 }
 bool ladderStep(uint64_t token,uint64_t step,void* player,bool permitted){
     if(allowed()&&token==lifecycle.epoch){
@@ -7717,6 +7799,11 @@ uint64_t initialize(void* object) {
     bind("void VR_ConsumeHandResetLesson()",consumeHandResetLesson);
     bind("bool VR_CameraCenterAccepted()",cameraCenterAccepted);
     bind("void VR_ConsumeCameraCenterLesson()",consumeCameraCenterLesson);
+    bind("bool VR_PauseLessonAccepted()",pauseLessonAccepted);       // R88ag pause lesson (pause_button / pause_chord)
+    bind("bool VR_PauseLessonByChord()",pauseLessonByChord);
+    bind("void VR_ConsumePauseLesson()",consumePauseLesson);
+    bind("bool VR_PauseButtonBound()",pauseButtonBound);
+    bind("bool VR_PauseBindingKnown()",pauseBindingKnown);
     bind("bool VR_DigitalBindingProbe(bool enabled, uint active, uint down, bool neutral, uint page)",digitalBindingProbe);
     bind("uint VR_MovementHand()",movementHandSetting);
     bind("bool VR_ConfigureWorldSize(uint percent)",configureWorldSize);
@@ -8021,6 +8108,7 @@ uint64_t initialize(void* object) {
     bind("int VR_ProbeRoundRecovery(uint64 epoch, iPhysicsWorld@ world, iPhysicsBody@ body, iLuxEntity@ owner, const cMatrixf &in root, const cMatrixf &in initialModel, uint kind, uint fit, uint initialFlags)",probeNativeRoundRecovery);
     bind("int VR_ProbeRoundRecoveryFlags(uint64 epoch, iPhysicsWorld@ world, iPhysicsBody@ body, iLuxEntity@ owner)",probeNativeRoundRecoveryFlags);
     bind("bool VR_SetHandTool(uint64 epoch, uint side, uint kind)",setHandTool);
+    bind("bool VR_ReleaseHandTool(uint64 epoch, uint side, uint kind)",releaseHandTool);   // R88ad ladder rail
     bind("uint64 VR_LanternPose(uint64 epoch, cMatrixf &out pose)",lanternPose);
     bind("uint64 VR_ThrowablePose(uint64 epoch, uint kind, cMatrixf &out pose)",throwablePose);
     bind("uint64 VR_FuelPose(uint64 epoch, uint kind, cMatrixf &out pose)",fuelPose);
@@ -8608,6 +8696,7 @@ bool probeCameraCenterOwnership(){
 }
 }
 bool consumeScriptLadderCenter(uint64_t epoch){return consumeLadderCenterImpl(epoch);}
+bool scriptLadderActive(uint64_t epoch){return ladderActiveImpl(epoch);}
 // R88ac private test probe (ladderoffset): the head as the stereo renderer DRAWS it (tracking origin applied). The
 // synthetic sessions' tracked head frame is the published source head (identity replay origin), so it cannot show a
 // re-centre. Read-only; physical-round-source probe sessions only.
@@ -8783,8 +8872,11 @@ void sampleScriptMenuInput(const XrRuntime* xr) {
     const unsigned surface=currentPanelSurface();
     const auto digitalBefore=digitalBindings.state();
     const auto releasedBefore=digitalBindings.proposalReleased();
-    if(!digitalBindingProbeEnabled)digitalBindings.sample(lifecycle.epoch,xr->inputGeneration(),xr->displayTime(),GetTickCount64(),
-        xr->focused()&&xr->headValid()&&xr->shouldRender(),panelSurface==surface?panelPage:0,digitalSources(*xr));
+    if(!digitalBindingProbeEnabled){
+        const bool digitalFocus=xr->focused()&&xr->headValid()&&xr->shouldRender();
+        digitalBindings.sample(lifecycle.epoch,xr->inputGeneration(),xr->displayTime(),GetTickCount64(),
+            digitalFocus,panelSurface==surface?panelPage:0,chordedSources(*xr,xr->displayTime(),digitalFocus));
+    }
     if(digitalBefore!=digitalBindings.state()||releasedBefore!=digitalBindings.proposalReleased())resetDigitalConsumers();
     if(!privatePanelCancelEnabled){
         const auto& navigation=xr->hand(movementHand.movement());
@@ -8898,7 +8990,10 @@ void sampleScriptMenuInput(const XrRuntime* xr) {
     centerCameraPress.sample(lifecycle.epoch,xr->inputGeneration(),xr->displayTime(),GetTickCount64(),xr->focused(),centerActive,centerDown);
     if(centerCameraPress.consume(lifecycle.epoch,GetTickCount64()))requestCameraCenter();
     sampleHandReset(*xr,interaction()&&!surface&&worldInput,leftRevolver);
-    const bool active[3]{pauseSignal>=0,false,false},down[3]{pauseSignal==1,false,false};
+    // R88ad: both stick clicks (StickChord) press Pause on every controller, whatever Pause is bound to.
+    // The slot stays active while the bindings are ready so it arms (released-first) before the chord.
+    const bool chordReady=digitalBindings.ready();
+    const bool active[3]{pauseSignal>=0,chordReady,false},down[3]{pauseSignal==1,chordReady&&stickChord.chordDown(),false};
     menuPress.sample(lifecycle.epoch,xr->inputGeneration(),xr->displayTime(),GetTickCount64(),xr->focused(),active,down);
     const bool inventoryActive[3]{inventorySignal>=0,false,false},inventoryDown[3]{inventorySignal==1,false,false};
     inventoryPress.sample(lifecycle.epoch,xr->inputGeneration(),xr->displayTime(),GetTickCount64(),xr->focused(),inventoryActive,inventoryDown);

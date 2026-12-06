@@ -119,6 +119,278 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 	
 	//------------------------------------------------------------
 	
+#if BUNKER_VR
+	// R88ad physical ladders (tools/physical_ladder_patches.py).
+	float mfBVRBack=0,mfBVRPhysAuto=0,mfBVRTravel=0,mfBVRRungAcc=0,mfBVRPrevSqueeze0=0,mfBVRPrevSqueeze1=0,mfBVRGrace0=0,mfBVRGrace1=0;
+	uint64 mlBVRDriveTicket=0;
+	int mlBVRDrive=-1;
+	bool mbBVRGrip0=false,mbBVRGrip1=false;
+	cVector3f mvBVRAnchor0=cVector3f(0),mvBVRAnchor1=cVector3f(0);
+	// R88af (user on 1937 video: "the authored hand pose doesn't play, and the hands don't snap to the bar"): the hand
+	// that grips is drawn wrapped round the rung (or rail) it grabbed, in Henri's bar grip (custom bar_r* poses, by the
+	// measured radius) through VR_MechGrip; the rung is measured once per grab by rays toward the ladder.
+	int mlBVRRungPose0=-1,mlBVRRungPose1=-1,mlBVRScanReports=0;
+	cVector3f mvBVRRungC0=cVector3f(0),mvBVRRungC1=cVector3f(0),mvBVRRungA0=cVector3f(1,0,0),mvBVRRungA1=cVector3f(1,0,0);
+	void BunkerVRLadderUnwrap(uint64 alEpoch,uint alSide)
+	{
+		if((alSide==0?mlBVRRungPose0:mlBVRRungPose1)>=0)
+			cLux_VR_MechGrip(alEpoch,alSide,-1,cVector3f(0),cVector3f(1,0,0),cVector3f(0,1,0),cVector3f(0),0);
+		if(alSide==0)mlBVRRungPose0=-1;else mlBVRRungPose1=-1;
+	}
+	// One ray toward the ladder that passes dynamic bodies (the VR hands, props): the static hit distance, or -1.
+	float BunkerVRLadderRay(const cVector3f &in avStart,const cVector3f &in avDir,float afLength)
+	{
+		// Up to 8 hits passed: the gripping hand is a palm plus finger bodies (1943: 3 left rays at the hand's own height
+		// stopped in its fingers, so the rung beside the hand went unseen).
+		float fTravel=0;
+		for(int i=0;i<8;++i)
+		{
+			float fDist=0;cVector3f vNormal=cVector3f(0);
+			iPhysicsBody@ pHit=cLux_GetClosestBody(avStart+avDir*fTravel,avDir,afLength-fTravel,fDist,vNormal);
+			if(pHit is null)return -1;
+			if(pHit.GetMass()<=0.f)return fTravel+fDist;
+			fTravel+=fDist+0.02f;
+			if(fTravel>=afLength)return -1;
+		}
+		return -1;
+	}
+	// alCount rays afStep apart across avAcross, centred on avStart. The front-most surface (within 3 cm of the nearest
+	// hit) forms bands; the band nearest the centre: afCentre its offset, afHalf its half extent, afDepth its front
+	// distance. 0 nothing, 1 a band, 2 one band over the whole scan (a vertical member or a wall).
+	int BunkerVRLadderScan(const cVector3f &in avStart,const cVector3f &in avAcross,const cVector3f &in avDir,int alCount,
+		float afStep,float &out afCentre,float &out afHalf,float &out afDepth)
+	{
+		afCentre=0;afHalf=0;afDepth=0;
+		array<float> vDepth(alCount,-1.f);
+		float fFront=1000.f,fMid=float(alCount-1)*0.5f;
+		for(int i=0;i<alCount;++i)
+		{
+			vDepth[i]=BunkerVRLadderRay(avStart+avAcross*((float(i)-fMid)*afStep),avDir,0.6f);
+			if(vDepth[i]>=0 && vDepth[i]<fFront)fFront=vDepth[i];
+		}
+		if(fFront>=1000.f)return 0;
+		int lBest=-1,lBestEnd=-1,lStart=-1;float fBest=1000.f;
+		for(int i=0;i<=alCount;++i)
+		{
+			bool bFeature=i<alCount && vDepth[i]>=0 && vDepth[i]<=fFront+0.03f;
+			if(bFeature && lStart<0)lStart=i;
+			if(!bFeature && lStart>=0)
+			{
+				float fAt=cMath_Abs((float(lStart+i-1)*0.5f-fMid)*afStep);
+				if(fAt<fBest){fBest=fAt;lBest=lStart;lBestEnd=i-1;}
+				lStart=-1;
+			}
+		}
+		if(lBest<0)return 0;
+		afDepth=1000.f;
+		for(int i=lBest;i<=lBestEnd;++i)if(vDepth[i]<afDepth)afDepth=vDepth[i];
+		afCentre=(float(lBest+lBestEnd)*0.5f-fMid)*afStep;
+		afHalf=float(lBestEnd-lBest+1)*afStep*0.5f;
+		return lBest==0 && lBestEnd==alCount-1?2:1;
+	}
+	// custom_hand_poses bar_r050..bar_r245 (0..8): the first whose radius covers afRadius (build_custom_hand_poses bar_pose).
+	int BunkerVRLadderBarPose(float afRadius)
+	{
+		if(afRadius<=0.0051f)return 0;if(afRadius<=0.0071f)return 1;if(afRadius<=0.0096f)return 2;
+		if(afRadius<=0.0121f)return 3;if(afRadius<=0.0146f)return 4;if(afRadius<=0.0171f)return 5;
+		if(afRadius<=0.0196f)return 6;if(afRadius<=0.0221f)return 7;return 8;
+	}
+	// The rung (or, with the hand on a side rail, the rail) under avHand: its axis point level with the hand and its
+	// direction (a rung: the climber's right); returns the bar pose. Nothing measurable (no static collision): a 12 mm
+	// bar at the hand across the ladder.
+	int BunkerVRLadderGripFrame(const cVector3f &in avHand,const cVector3f &in avForward,cVector3f &out avCentre,cVector3f &out avAxis)
+	{
+		cVector3f vUp=cVector3f(0,1,0),vRight=cMath_Vector3Normalize(cMath_Vector3Cross(vUp,avForward));
+		// The rays start 2 cm in front of the hand (1942: started 25 cm back, inside Henri's own character capsule, every
+		// ray came back empty whenever the hand was level with a rung; the closest-body query drops the character as a
+		// hit instead of looking past it). The gripping hand's own body is dynamic and passed by BunkerVRLadderRay.
+		cVector3f vDir=avForward*-1.f,vStart=avHand+avForward*0.02f;
+		avCentre=avHand;avAxis=vRight;
+		// Coarse: 1 cm over +-27 cm (Bunker's metal ladders have one 16 mm rung per 0.5 m section, so a grab between two
+		// rungs still finds the nearer); fine: 2.5 mm over +-3 cm about the rung found, for its height and radius.
+		float fC=0,fHalf=0,fDepth=0;
+		int lKind=BunkerVRLadderScan(vStart,vUp,vDir,55,0.01f,fC,fHalf,fDepth);
+		if(mlBVRScanReports<24)
+		{
+			++mlBVRScanReports;
+			LogNewLine("BVR_LADDER_SCAN_COARSE kind="+lKind+" c="+fC+" half="+fHalf+" depth="+fDepth+" hand="+avHand.x+","+avHand.y+","+avHand.z);
+		}
+		if(lKind==1 && fHalf>0.03f)lKind=2;   // taller than 6 cm: a wall or a post, not a rung
+		if(lKind==1)
+		{
+			float fC2=0,fHalf2=0,fDepth2=0;
+			int lFine=BunkerVRLadderScan(vStart+vUp*fC,vUp,vDir,25,0.0025f,fC2,fHalf2,fDepth2);
+			if(lFine==1){fC+=fC2;fHalf=fHalf2;fDepth=fDepth2;}
+			avCentre=vStart+vUp*fC+vDir*(fDepth+fHalf);
+			// Bounded troubleshooting record (first 24 grabs per session).
+			if(mlBVRScanReports<=24)
+			{
+				LogNewLine("BVR_LADDER_SCAN fine="+lFine+" half="+fHalf+" depth="+fDepth+" hand="+avHand.x+","+avHand.y+","+avHand.z+
+					" forward="+avForward.x+","+avForward.y+","+avForward.z+" centre="+avCentre.x+","+avCentre.y+","+avCentre.z);
+			}
+			return BunkerVRLadderBarPose(fHalf);
+		}
+		if(lKind==2 && BunkerVRLadderScan(vStart,vRight,vDir,49,0.005f,fC,fHalf,fDepth)==1)
+		{
+			avAxis=vUp;avCentre=vStart+vRight*fC+vDir*(fDepth+fHalf);
+			return BunkerVRLadderBarPose(fHalf);
+		}
+		return 3;
+	}
+	void BunkerVRPhysicalLadderRelease(uint64 alEpoch)
+	{
+		cLux_VR_ReleaseHandTool(alEpoch,0,52);   // also a hand in its 0.8 s grace (only ends the rail hold)
+		cLux_VR_ReleaseHandTool(alEpoch,1,53);
+		BunkerVRLadderUnwrap(alEpoch,0);BunkerVRLadderUnwrap(alEpoch,1);
+		mbBVRGrip0=false;mbBVRGrip1=false;mlBVRDrive=-1;mfBVRGrace0=0;mfBVRGrace1=0;mlBVRDriveTicket=0;
+	}
+	void BunkerVRPhysicalLadderReset(uint64 alEpoch)
+	{
+		BunkerVRPhysicalLadderRelease(alEpoch);
+		mfBVRPhysAuto=0;mfBVRTravel=0;mfBVRBack=0;mfBVRRungAcc=0;mfBVRPrevSqueeze0=0;mfBVRPrevSqueeze1=0;
+		cScript_SetGlobalVarBool("BVR_PhysLadderHands",false);
+	}
+	// True while a gripping hand drives the climb; afDelta: the world height to move this update.
+	bool BunkerVRPhysicalLadder(float afTimeStep,float afHeight,float afMaxHeight,bool abStick,float &out afDelta)
+	{
+		afDelta=0;
+		uint64 epoch=cLux_VR_GetEpoch();
+		if(!cLux_VR_MotionControlsActive() || !cLux_GetUserConfig().GetBool("BunkerVR","PhysicalLadders",true) ||
+		   mbExiting || mfBVRPhysAuto!=0)
+		{
+			BunkerVRPhysicalLadderRelease(epoch);
+			return false;
+		}
+		cScript_SetGlobalVarBool("BVR_PhysLadderHands",true);
+		cLuxArea@ pArea=cLux_ID_Area(m_idArea);
+		iPhysicsBody@ pBody=pArea is null?null:pArea.GetAreaBody();
+		if(pBody is null)return false;
+		cMatrixf mtxWorldToArea=cMath_MatrixInverse(pBody.GetWorldMatrix());
+		cVector3f vHalf=pBody.GetShape().GetSize()*0.5f;
+		// The native ladder facing (SetupLadder): from the ladder toward the climber, levelled.
+		cVector3f vForward=cMath_MatrixInverse(pBody.GetLocalMatrix()).GetForward();
+		vForward.y=0;
+		if(vForward.Length()<0.01f)vForward=cVector3f(0,0,1);
+		vForward=cMath_Vector3Normalize(vForward);
+		for(uint side=0;side<2;++side)
+		{
+			cMatrixf mtxGrip;float fTrigger=0,fSqueeze=0;
+			bool bFrame=cLux_VR_ControllerFrame(epoch,side,mtxGrip,fTrigger,fSqueeze)!=0;
+			if(!bFrame)fSqueeze=0;
+			float fPrev=side==0?mfBVRPrevSqueeze0:mfBVRPrevSqueeze1;
+			if(side==0)mfBVRPrevSqueeze0=fSqueeze;else mfBVRPrevSqueeze1=fSqueeze;
+			bool bHeld=side==0?mbBVRGrip0:mbBVRGrip1;
+			cVector3f vHand=mtxGrip.GetTranslation();
+			cVector3f vAnchor=side==0?mvBVRAnchor0:mvBVRAnchor1;
+			if(bHeld)
+			{
+				if(abStick)vAnchor=vHand;   // the stick moves Henri: the grip follows the hand
+				if(!bFrame || fSqueeze<0.35f || (mlBVRDrive!=int(side) && (vHand-vAnchor).Length()>0.25f))
+				{
+					// The rail hold stays on the released hand for 0.8 s (drawn at its controller, not pinned): a rail
+					// release rebuilt the free hand's body, which the ladder's collision blocked (1934 "Native physical
+					// hand spawn blocked"), so the next grip had no drawn hold. A quick regrab keeps the same hand body.
+					bHeld=false;if(side==0)mfBVRGrace0=0.8f;else mfBVRGrace1=0.8f;
+				}
+			}
+			else if(bFrame && fSqueeze>=0.6f && fPrev<0.6f && cLux_VR_HeldGripTicket(epoch,side)==0)
+			{
+				cVector3f vLocal=cMath_MatrixMul(mtxWorldToArea,vHand);
+				if(cMath_Abs(vLocal.x)<=vHalf.x+0.15f && cMath_Abs(vLocal.z)<=vHalf.z+0.3f &&
+				   vLocal.y>=-vHalf.y-0.1f && vLocal.y<=vHalf.y+0.4f)
+				{
+					bHeld=true;vAnchor=vHand;mlBVRDrive=int(side);mlBVRDriveTicket=0;
+					// R88ag: the ladder lesson's success (interaction_hints.hps BunkerVRLadderLesson).
+					cScript_SetGlobalVarInt("BVR_PhysLadderGrabs",cScript_GetGlobalVarInt("BVR_PhysLadderGrabs")+1);
+					cLux_VR_WeaponFeedback(epoch,side,1);
+				}
+			}
+			float fGrace=side==0?mfBVRGrace0:mfBVRGrace1;
+			// While the released hand stays within 35 cm of the ladder (1935: a hand resting beside the rails for a full
+			// alternate cycle respawned inside them, "spawn blocked"), its rail hold is kept; it counts down only away.
+			cVector3f vNear=cMath_MatrixMul(mtxWorldToArea,vHand);
+			bool bNearLadder=cMath_Abs(vNear.x)<=vHalf.x+0.35f && cMath_Abs(vNear.z)<=vHalf.z+0.45f &&
+				vNear.y>=-vHalf.y-0.3f && vNear.y<=vHalf.y+0.6f;
+			if(!bHeld && fGrace>0 && bNearLadder)fGrace=0.8f;
+			if(!bHeld && fGrace>0)
+			{
+				fGrace-=afTimeStep;
+				if(fGrace>0)cLux_VR_SetHandTool(epoch,side,side==0?uint(52):uint(53));
+				else cLux_VR_ReleaseHandTool(epoch,side,side==0?uint(52):uint(53));
+				if(side==0)mfBVRGrace0=fGrace;else mfBVRGrace1=fGrace;
+			}
+			if(bHeld)
+			{
+				if(side==0)mfBVRGrace0=0;else mfBVRGrace1=0;
+				cLux_VR_SetHandTool(epoch,side,side==0?uint(52):uint(53));
+				// The hand wraps its rung (measured once per grab, and again when a stick climb has carried the hand more
+				// than 20 cm from it; 1944: a one-update stick reading dropped the wrap and the re-measure took the next rung).
+				int lWrapped=side==0?mlBVRRungPose0:mlBVRRungPose1;
+				cVector3f vWrapped=side==0?mvBVRRungC0:mvBVRRungC1;
+				if(abStick && lWrapped>=0 && (vHand-vWrapped).Length()>0.2f)BunkerVRLadderUnwrap(epoch,side);
+				// While the stick climbs, no new measurement (the hand is moving with Henri); the kept wrap stays drawn.
+				if(!abStick || (side==0?mlBVRRungPose0:mlBVRRungPose1)>=0)
+				{
+					int lPose=side==0?mlBVRRungPose0:mlBVRRungPose1;
+					cVector3f vC=side==0?mvBVRRungC0:mvBVRRungC1,vA=side==0?mvBVRRungA0:mvBVRRungA1;
+					if(lPose<0)
+					{
+						lPose=BunkerVRLadderGripFrame(vHand,vForward,vC,vA);
+						if(side==0){mlBVRRungPose0=lPose;mvBVRRungC0=vC;mvBVRRungA0=vA;}
+						else{mlBVRRungPose1=lPose;mvBVRRungC1=vC;mvBVRRungA1=vA;}
+					}
+					// Fixed grip, outward toward the climber, no roll (1940: XSignFree let the thumb end flip with the
+					// controller's twist, jumping the drawn hand to the other side of the rung, and a free roll orbited it
+					// behind the ladder). The bar grip's root lies along +-(axis x outward) by hand side (bar_r* socket),
+					// so on a rung the right hand's little finger points to the climber's right and the left hand's to
+					// the left: both wrists hang below the rung on the climber's side (door-bar convention, outward toward
+					// the player). A side rail takes the door code's thumb-up rule (MechGripThumbUp 128).
+					if(vA.y>0.9f)cLux_VR_MechGrip(epoch,side,lPose,vC,vA,vForward,cVector3f(0,0,0),32|128);
+					else cLux_VR_MechGrip(epoch,side,lPose,vC,side==1?vA:vA*-1.f,vForward,cVector3f(0,0,0),32);
+				}
+			}
+			else BunkerVRLadderUnwrap(epoch,side);
+			if(side==0){mbBVRGrip0=bHeld;mvBVRAnchor0=vAnchor;}else{mbBVRGrip1=bHeld;mvBVRAnchor1=vAnchor;}
+		}
+		if(mlBVRDrive==0 && !mbBVRGrip0)mlBVRDrive=mbBVRGrip1?1:-1;
+		if(mlBVRDrive==1 && !mbBVRGrip1)mlBVRDrive=mbBVRGrip0?0:-1;
+		if(mlBVRDrive<0 || abStick)return false;
+		cMatrixf mtxDrive;float fDT=0,fDS=0;
+		uint64 lTicket=cLux_VR_ControllerFrame(epoch,uint(mlBVRDrive),mtxDrive,fDT,fDS);
+		if(lTicket==0)return false;
+		// One move per controller sample (1934 at 120 Hz: two updates read the same sampled hand, which the first
+		// move had made stale, so the body moved twice and oscillated): a repeated sample holds the height.
+		if(lTicket==mlBVRDriveTicket)return true;
+		mlBVRDriveTicket=lTicket;
+		cVector3f vDriveAnchor=mlBVRDrive==0?mvBVRAnchor0:mvBVRAnchor1;
+		float fDelta=cMath_Clamp(vDriveAnchor.y-mtxDrive.GetTranslation().y,-0.15f,0.15f);
+		fDelta=cMath_Clamp(fDelta,0.02f-afHeight,(afMaxHeight-0.01f)-afHeight);
+		// Travel toward an end (auto-finish needs 0.15 m of it). A reversal counts only once it adds up to 10 cm (1946,
+		// captured: each pull ends with a few mm of overshoot back, which reset the travel every cycle, so it peaked at
+		// 0.12-0.13 m and a down climb stood at the floor; real hands also tremble and dip).
+		if(mfBVRTravel!=0 && fDelta*mfBVRTravel<0)
+		{
+			mfBVRBack+=cMath_Abs(fDelta);
+			if(mfBVRBack>0.1f){mfBVRTravel=fDelta>0?mfBVRBack:-mfBVRBack;mfBVRBack=0;}
+			else mfBVRTravel+=fDelta;
+		}
+		else{mfBVRBack=0;mfBVRTravel+=fDelta;}
+		mfBVRRungAcc+=cMath_Abs(fDelta);
+		if(mfBVRRungAcc>=0.5f){mfBVRRungAcc-=0.5f;cLux_VR_WeaponFeedback(epoch,uint(mlBVRDrive),1);}
+		float fNext=afHeight+fDelta;
+		if(mfBVRTravel>0.15f && fNext>=afMaxHeight-0.5f)mfBVRPhysAuto=1;
+		else if(mfBVRTravel<-0.15f && fNext<=0.5f)mfBVRPhysAuto=-1;
+		if(mfBVRPhysAuto!=0)
+		{
+			BunkerVRPhysicalLadderRelease(epoch);
+			cScript_SetGlobalVarBool("BVR_PhysLadderHands",false);
+			return false;
+		}
+		afDelta=fDelta;
+		return true;
+	}
+#endif
+	
 	void SetupLadder()
 	{
 		/////////////////////////////////////
@@ -141,6 +413,9 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 	
 	void OnEnterState(int alPrevStateId)
 	{
+#if BUNKER_VR
+		BunkerVRPhysicalLadderReset(cLux_VR_GetEpoch());
+#endif
 		/////////////////////////////////////
 		// Get data
 		iCharacterBody@ pCharBody = cLux_GetPlayer().GetCharacterBody();
@@ -276,6 +551,9 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 	
 	void OnLeaveState(int alNextStateId)
 	{
+#if BUNKER_VR
+		BunkerVRPhysicalLadderReset(cLux_VR_GetEpoch());
+#endif
 		cLux_GetPlayer().GetCharacterBody().SetTestCollision(true);
 		
 		//////////////////////////////
@@ -363,6 +641,9 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 		const float fSoundSpacing = 0.5;
 		
 		float fMaxHeight = pBody.GetShape().GetSize().y - (pCharBody.GetSize().y - 0.01f);
+#if BUNKER_VR
+		cScript_SetGlobalVarBool("BVR_PhysLadderHands",false);
+#endif
 		
 		float fMoveRollAngle = cMath_Sin( (fHeight / fSoundSpacing)*cMath_Pi)*1.05f;
 				
@@ -424,15 +705,8 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 				
 				cVector3f vFinalRot = cMath_MatrixMul(mtxAreaStartDiff, vRot);
 				
-				bool bvrNativeAttachTurn=true;
-#if BUNKER_VR
-        bvrNativeAttachTurn=!cLux_VR_MotionControlsActive();
-#endif
-				if(bvrNativeAttachTurn)
-				{
 				pCam.SetPitch(vFinalRot.x);
 				pCharBody.SetYaw(vFinalRot.y);
-				}
 				
 				//////////////////////////
 				// Rotation done
@@ -494,6 +768,9 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 		else if(mlState == 1)
 		{
 			mvCharPosition = pCharBody.GetPosition();
+#if BUNKER_VR
+			if(mfBVRPhysAuto!=0 && !mbExiting)mfInputMoveMul=mfBVRPhysAuto;
+#endif
 						
 			//////////////////////////
 			//Get movement
@@ -547,6 +824,16 @@ class cScrPlayerState_Ladder : iScrPlayerState, iScrPlayerState_Interface
 				
 				mvCharPosition.y += fUsedMoveMul*afTimeStep*fSpeedMul*mfPregMul;
 			}
+#if BUNKER_VR
+			float bvrPhysDelta=0;
+			if(BunkerVRPhysicalLadder(afTimeStep,fHeight,fMaxHeight,mfInputMoveMul!=0,bvrPhysDelta) && mfInputMoveMul==0 && !mbExiting)
+			{
+				mvCharPosition.y+=bvrPhysDelta;
+				mfGoalYPosition=mvCharPosition.y;
+				fUsedMoveMul=bvrPhysDelta>0.0005f?1.f:(bvrPhysDelta<-0.0005f?-1.f:0.f);
+				if(fUsedMoveMul!=0)mfLastMovementMul=fUsedMoveMul;
+			}
+#endif
 			
 			// Disabled collision checks to avoid having the player blocked because of physics items being stuck on the ladder.
 			/////////////////////////////////

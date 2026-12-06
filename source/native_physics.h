@@ -97,6 +97,7 @@ void clearNativeHeldSaveSnapshot();
 bool nativeHandHoldsEntity(uint64_t epoch,unsigned side,const EntityIdentity* entity);
 bool nativeReseatHeld(uint64_t epoch,unsigned side,const Matrix& correction);
 bool nativeAnalogRolesIdle(unsigned side);
+bool nativeAnalogRolesIdleForEmptyGrip(unsigned side);   // R88ad: ignores a settled owner of the other hand
 bool verifyNativeHandShapes(uint64_t epoch,unsigned fit,void* world);
 // Explicit private-profile persistence diagnostic; no production replacement.
 int probeNativeRoundShape(uint64_t epoch,void* world,void* body,void* owner,bool replace);

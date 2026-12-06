@@ -560,6 +560,14 @@ class cScrPropPlayerBody : iScrProp, iScrProp_Interface
         int head=mesh.GetSubMeshEntityIndex(owner.GetName()+"_player_body_soldier_shadowcaster");
         for(int i=0;i<mesh.GetSubMeshEntityNum();++i)
             if(i!=head)mesh.GetSubMeshEntity(i).SetRenderFlagBit(eRenderableFlag_VisibleInNonReflection,!manual);
+        // R88ad physical ladders: while the VR hands climb, Henri's own arms and hands are not drawn (his body is).
+        if(state==ePlayerState_Ladder && cLux_VR_MotionControlsActive() && cScript_GetGlobalVarBool("BVR_PhysLadderHands"))
+        {
+            int arms=mesh.GetSubMeshEntityIndex(owner.GetName()+"_player_body_soldier_arms");
+            int hands=mesh.GetSubMeshEntityIndex(owner.GetName()+"_player_body_soldier_hand");
+            if(arms>=0)mesh.GetSubMeshEntity(arms).SetRenderFlagBit(eRenderableFlag_VisibleInNonReflection,false);
+            if(hands>=0)mesh.GetSubMeshEntity(hands).SetRenderFlagBit(eRenderableFlag_VisibleInNonReflection,false);
+        }
     }
 
 #endif

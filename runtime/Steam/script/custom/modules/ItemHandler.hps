@@ -6902,6 +6902,7 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
         if(part=="fuel_cap"){bone="j_fuel_lid";centre=cVector3f(-0.000743214f,0.002326434f,0.000050177f);return true;}
         if(part=="bandage_lid"){bone="j_Tin_Lid";centre=cVector3f(0.002348893f,-0.000129577f,-0.000823715f);return true;}
         if(part=="medkit_cork"){bone="j_cork";centre=cVector3f(-0.000024949f,0.000762672f,0.000098051f);return true;}
+        if(part=="medkit_bottle"){bone="j_bottle";centre=cVector3f(0.000000000f,0.062544496f,0.000000940f);return true;}
         if(part=="lantern_ring"){bone="j_string_ring";centre=cVector3f(-0.000000000f,-0.012362220f,-0.000000485f);return true;}
         if(part=="torch_cloth"){bone="j_torch";centre=cVector3f(-0.000190923f,0.197375311f,0.000459407f);return true;}
         if(part=="detonator_bar"){bone="j_detonator_arm";centre=cVector3f(0.000000048f,-0.000008370f,-0.000000009f);return true;}
@@ -6912,6 +6913,9 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
         if(part=="door_lock_button"){bone="";centre=cVector3f(-0.169921998f,0.000000000f,0.107083637f);return true;}
         if(part=="trench_ammo"){bone="#trench_ammo";centre=cVector3f(0.002841175f,0.023924999f,0.000694443f);return true;}
         if(part=="trench_rag"){bone="#trench_rag";centre=cVector3f(-0.043183837f,0.015624552f,0.004473403f);return true;}
+        if(part=="shotgun_pump"){bone="j_pump";centre=cVector3f(-0.005879382f,-0.001565731f,-0.000015884f);return true;}
+        if(part=="round_revolver"){bone="";centre=cVector3f(-0.024678076f,-0.000000002f,-0.000000001f);return true;}
+        if(part=="round_shotgun"){bone="";centre=cVector3f(-0.022705294f,0.000000000f,0.000000037f);return true;}
         return false;
     }
     // The source skin is copied at render time. Names are from the stock rig.
@@ -6952,6 +6956,7 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
     [nosave] uint64 mlBVRMoveLessonEpoch=0;
     [nosave] bool mbBVRMoveWasCrouch=false,mbBVRMoveWasRun=false,mbBVRMoveWasAir=false;
     [nosave] float mfBVRCenterPlay=0.f;   // R88s: seconds of normal play this session (center_button)
+    [nosave] float mfBVRChordPlay=0.f;[nosave] bool mbBVRChordLogged=false,mbBVRPauseButtonLogged=false;   // R88ag: pause lesson
     bool BunkerVRMoveStateBool(const tString &in func)
     {
         cScript_SetGlobalReturnBool(false);
@@ -7017,6 +7022,34 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
             if(cLux_GetPlayer() !is null && cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Normal)mfBVRCenterPlay+=dt;
             centerDue=mfBVRCenterPlay>=90.f;
         }
+        // R88ag (user: "Bound check only", then "Yes, one lesson"): one pause lesson, once per save after 30 s of normal
+        // play, before the re-center lesson. Pause bound to a physical source (OpenXR reports the routed action active):
+        // pause_button pulses that button; not bound: pause_chord ("click both thumbsticks together"). The two forms
+        // share their counts: either learned or shown counts for both. Any accepted controller pause learns it.
+        uint chordId=cLux_VR_InteractionHintId("pause_chord"),buttonId=cLux_VR_InteractionHintId("pause_button");
+        if(cLux_VR_PauseLessonAccepted())
+        {
+            if(BunkerVRLessonCount(chordId,"S")==0 || BunkerVRLessonCount(buttonId,"S")==0)
+            {
+                cScript_SetGlobalVarInt(BunkerVRLessonKey(chordId,"S"),1);cScript_SetGlobalVarInt(BunkerVRLessonKey(buttonId,"S"),1);
+                LogNewLine("BunkerVR controller lesson: pause learned by a "+(cLux_VR_PauseLessonByChord()?"chord":"button")+" pause");
+            }
+            cLux_VR_ConsumePauseLesson();
+        }
+        int pauseShown=cMath_Max(BunkerVRLessonCount(chordId,"D"),BunkerVRLessonCount(buttonId,"D"));
+        int pauseLearned=cMath_Max(BunkerVRLessonCount(chordId,"S"),BunkerVRLessonCount(buttonId,"S"));
+        bool chordDue=false,pauseButtonDue=false;
+        if(pauseLearned==0 && pauseShown==0 && cLux_VR_PauseBindingKnown())
+        {
+            if(cLux_GetPlayer() !is null && cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Normal)mfBVRChordPlay+=dt;
+            if(mfBVRChordPlay>=30.f)
+            {
+                bool bound=cLux_VR_PauseButtonBound();
+                chordDue=!bound;pauseButtonDue=bound;
+                if(bound && !mbBVRPauseButtonLogged){mbBVRPauseButtonLogged=true;LogNewLine("BunkerVR controller lesson: pause_button due (Pause bound)");}
+                if(!bound && !mbBVRChordLogged){mbBVRChordLogged=true;LogNewLine("BunkerVR controller lesson: pause_chord due (Pause has no bound button)");}
+            }
+        }
         bool recover=cScript_GetGlobalVarInt(resetKey)==0 && cLux_VR_OfferHandRecovery();
         uint context=cLux_VR_ControllerOpportunity(cLux_VR_GetEpoch());
         tString lesson;
@@ -7033,6 +7066,8 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
         if(BunkerVRMovementLessonDone(dt,cLux_VR_GetEpoch(),BunkerVRMovementLessonName(lesson)?lesson:"") && msBVRMoveLesson!="")
         {lesson=msBVRMoveLesson;success=true;msBVRMoveLesson="";}
         if(lesson=="" && cLux_VR_JournalOpportunity())lesson="journal_button";
+        if(lesson=="" && chordDue)lesson="pause_chord";
+        if(lesson=="" && pauseButtonDue)lesson="pause_button";
         if(lesson=="" && centerDue)lesson="center_button";
         if(lesson=="")return;
         uint id=cLux_VR_InteractionHintId(lesson);
@@ -7060,7 +7095,20 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
             return;
         }
         if(BunkerVRHintOffer(dt,epoch,side,lesson,body,"",at,true,false,success))
+        {
             cLux_VR_InteractionHintPartMesh(epoch,side,id,0,button,"",false);
+            // R88ag: the chord's other half, the right thumbstick, pulses as the lesson's second part.
+            if(lesson=="pause_chord")
+            {
+                uint rightModel=cLux_VR_ControllerLessonModel(1,part);
+                if(rightModel!=0 && BunkerVRRegisterControllerHints(1,rightModel))
+                {
+                    cVector3f rightAt;
+                    tID rightStick=BunkerVRFindHintMesh(world,epoch,1,"bvr_ctrl_"+rightModel+"_1_"+part,true,rightAt);
+                    if(rightStick!=tID_Invalid)cLux_VR_InteractionHintPartMesh(epoch,side,id,1,rightStick,"",false);
+                }
+            }
+        }
     }
     // Holster placement (VR settings > Place revolver holster, or the startup
     // "Place in game" choice): an always-on prompt on the controller that
@@ -7379,11 +7427,119 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
             if(eligible)mbBVRCraftHintOffered=true;
         }
     }
+    // R88ad (user on R26MV: "two more one-time Alyx-style lessons/visual hints ... if you accidentally eject a live shotgun
+    // shell from your shotgun, and ... if you drop a live revolver bullet or shotgun shell, where the dropped bullet/shell
+    // would pulse"). A loose LIVE round in the world (the mod's round actors: entities/bunker_vr/ammunition/*_live.ent;
+    // spent cases never count) within 4 m pulses with its lesson: "BunkerVR_Eject_*" is a shell the pump ejected live
+    // (live_shell_eject); any other is a round a hand let go of (dropped_round). Taking it (held, or gone from the world:
+    // stored at the shoulder or loaded) is the success; each lesson is learned once per save (rules: one success).
+    [nosave] uint64 mlBVRLooseRoundEpoch=0;[nosave] tString msBVRLooseRoundName="",msBVRLooseRoundLesson="",msBVRLooseRoundPart="";
+    [nosave] tID mBVRLooseRoundMesh=tID_Invalid;[nosave] float mfBVRLooseRoundSuccessLeft=0.f;
+    // R88ad (tr-lessondrop 1929: the round taken at the left shoulder is created a frame before its hold registers, so it
+    // was "offered" while still in the hand and its hold counted as the success: the lesson was learned before any drop
+    // and never shown). A round is offered only after it has been loose (no hand holding it) for 0.3 s.
+    [nosave] tString msBVRLooseRoundCandidate="";[nosave] float mfBVRLooseRoundLoose=0.f;
+    void BunkerVRLooseRoundHints(float dt)
+    {
+        cLuxMap@ map=cLux_GetCurrentMap();
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(map is null || cLux_GetPlayer() is null || epoch==0)return;
+        if(mlBVRLooseRoundEpoch!=epoch)
+        {
+            mlBVRLooseRoundEpoch=epoch;msBVRLooseRoundName="";msBVRLooseRoundLesson="";msBVRLooseRoundPart="";
+            mBVRLooseRoundMesh=tID_Invalid;mfBVRLooseRoundSuccessLeft=0.f;msBVRLooseRoundCandidate="";mfBVRLooseRoundLoose=0.f;
+        }
+        if(mfBVRLooseRoundSuccessLeft>0.f)
+        {
+            BunkerVRHintRigidPart(dt,map,epoch,2,msBVRLooseRoundLesson,mBVRLooseRoundMesh,msBVRLooseRoundPart,false,false,true);
+            mfBVRLooseRoundSuccessLeft-=dt;
+            return;
+        }
+        bool ejectLearned=BunkerVRLessonLearned("live_shell_eject"),dropLearned=BunkerVRLessonLearned("dropped_round");
+        // The offered round was taken: the success (shown for up to 1 s, as the ammo lesson).
+        if(msBVRLooseRoundName!="")
+        {
+            cLuxProp@ was=Map_GetProp(msBVRLooseRoundName);
+            if(was is null || !was.IsActive() || BunkerVRHeldByHand(epoch,was))
+            {
+                LogNewLine("BunkerVR round hint: "+msBVRLooseRoundLesson+" success ("+msBVRLooseRoundName+(was is null?" gone)":" taken)"));
+                msBVRLooseRoundName="";mfBVRLooseRoundSuccessLeft=1.f;
+                BunkerVRHintRigidPart(dt,map,epoch,2,msBVRLooseRoundLesson,mBVRLooseRoundMesh,msBVRLooseRoundPart,false,false,true);
+                return;
+            }
+        }
+        if(ejectLearned && dropLearned)return;
+        cVector3f head=cLux_GetPlayer().GetCamera().GetPosition();
+        bool normal=cLux_VR_HeldLocomotionState(cLux_GetPlayer().GetCurrentStateId(),cLux_GetPlayer().GetCurrentStateId()==ePlayerState_Normal);
+        array<iLuxEntity@> props;
+        map.GetEntityArray("BunkerVR_*",eLuxEntityType_Prop,"cScrPropPickup",props);
+        cLuxProp@ best=null;tString bestLesson="",bestPart="";float bestDistance=4.f*4.f;
+        for(uint i=0;i<props.length();++i)
+        {
+            cLuxProp@ p=cast<cLuxProp>(props[i]);
+            if(p is null || !p.IsActive() || p.GetMeshEntity() is null || BunkerVRHeldByHand(epoch,p))continue;
+            tString file=p.GetFileName();
+            bool revolver=file=="entities/bunker_vr/ammunition/revolver_live.ent",shotgun=file=="entities/bunker_vr/ammunition/shotgun_live.ent";
+            if(!revolver && !shotgun)continue;
+            bool ejected=cString_GetFirstStringPos(p.GetName(),"BunkerVR_Eject_")==0;
+            if((ejected && ejectLearned) || (!ejected && dropLearned))continue;
+            float d=(p.GetMeshEntity().GetBoundingVolume().GetWorldCenter()-head).SqrLength();
+            if(d>=bestDistance)continue;
+            @best=p;bestDistance=d;bestLesson=ejected?"live_shell_eject":"dropped_round";bestPart=revolver?"round_revolver":"round_shotgun";
+        }
+        if(best is null){msBVRLooseRoundCandidate="";return;}
+        if(best.GetName()!=msBVRLooseRoundName)
+        {
+            if(best.GetName()!=msBVRLooseRoundCandidate){msBVRLooseRoundCandidate=best.GetName();mfBVRLooseRoundLoose=0.f;}
+            mfBVRLooseRoundLoose+=dt;
+            if(mfBVRLooseRoundLoose<.3f)return;
+        }
+        if(best.GetName()!=msBVRLooseRoundName)LogNewLine("BunkerVR round hint: "+bestLesson+" offered for "+best.GetName());
+        msBVRLooseRoundName=best.GetName();msBVRLooseRoundLesson=bestLesson;msBVRLooseRoundPart=bestPart;
+        mBVRLooseRoundMesh=best.GetMeshEntity().GetID();
+        BunkerVRHintRigidPart(dt,map,epoch,2,bestLesson,mBVRLooseRoundMesh,bestPart,normal && !cLux_VR_BagIsOpen(),false,false);
+    }
+    // R88ag (user 2026-12-06: "Add the ladder lesson", physical ladders ON by default): one-time per save, above the main
+    // hand while Henri climbs a ladder in the physical mode (PlayerState_Ladder sets BVR_PhysLadderHands every climbing
+    // update; tools/physical_ladder_patches.py). The first hand grab (BVR_PhysLadderGrabs counts them) is the success,
+    // also when it comes before the panel shows. Text only: the rungs are static level geometry, nothing to pulse.
+    [nosave] uint64 mlBVRLadderLessonEpoch=0;[nosave] int mlBVRLadderGrabsSeen=0;[nosave] float mfBVRLadderSuccessLeft=0.f;
+    void BunkerVRLadderLesson(float dt)
+    {
+        uint64 epoch=cLux_VR_GetEpoch();
+        if(epoch==0 || cLux_GetPlayer() is null)return;
+        int grabs=cScript_GetGlobalVarInt("BVR_PhysLadderGrabs");
+        if(mlBVRLadderLessonEpoch!=epoch){mlBVRLadderLessonEpoch=epoch;mlBVRLadderGrabsSeen=grabs;mfBVRLadderSuccessLeft=0.f;}
+        uint side=cLux_VR_LeftHanded()?0:1;
+        if(mfBVRLadderSuccessLeft>0.f)
+        {
+            tID shown=BunkerVRHintHandMesh(side);
+            if(shown!=tID_Invalid)BunkerVRHintOffer(dt,epoch,side,"ladder_climb",shown,"",cVector3f_Zero,false,false,true);
+            mfBVRLadderSuccessLeft-=dt;
+            return;
+        }
+        bool climbing=cScript_GetGlobalVarBool("BVR_PhysLadderHands");
+        bool grabbed=grabs!=mlBVRLadderGrabsSeen;
+        mlBVRLadderGrabsSeen=grabs;
+        if((!climbing && !grabbed) || BunkerVRLessonLearned("ladder_climb"))return;
+        tID hand=BunkerVRHintHandMesh(side);
+        if(hand==tID_Invalid)return;
+        if(grabbed)
+        {
+            LogNewLine("BunkerVR ladder hint: ladder_climb success");
+            mfBVRLadderSuccessLeft=1.f;
+            BunkerVRHintOffer(dt,epoch,side,"ladder_climb",hand,"",cVector3f_Zero,false,false,true);
+            return;
+        }
+        BunkerVRHintOffer(dt,epoch,side,"ladder_climb",hand,"",cVector3f_Zero,true,false,false);
+    }
     void BunkerVRUpdateInteractionHintProfile(float dt)
     {
         if(!cLux_VR_InteractionEnabled())return;
         if(!BunkerVRHolsterPlacementLesson(dt))BunkerVRControllerLessons(dt);
         BunkerVRTrenchHints(dt);
+        BunkerVRLooseRoundHints(dt);   // R88ad
+        BunkerVRLadderLesson(dt);      // R88ag
         mfInteractionHintProfilePoll-=dt;
         if(mfInteractionHintProfilePoll>0.f)return;
         mfInteractionHintProfilePoll=60.f;
@@ -10470,6 +10626,11 @@ class cScrItemHandler : iScrUserModule, iScrUserModule_Interface, iScrItemHandle
         if(mlBVRHealStage==2)
         {
             cVector3f bottle=BunkerVRHealBone(display,"j_bottle");
+            // R88ad (user on R26MV: "does the bottle pulse for first-time healing"): once the flap is open the lesson
+            // ("Open the kit and take out the bottle") stays with the bottle pulsing until it is taken (its success
+            // is the take below, as before).
+            if(display.GetMeshEntity() !is null)BunkerVRHintRigidPart(dt,cLux_GetCurrentMap(),epoch,h,"medkit_open",
+                display.GetMeshEntity().GetID(),"medkit_bottle",BunkerVRHealUsable(),false,false);
             if(!BunkerVRFireTakeEdge(epoch,w,bottle,"MedkitBottleZone"))return;
             msBVRHealPart=BunkerVRHealSpawn("entities/bunker/gameplay/medkit/medkit_cutscene_no_bandage.ent",pose);
             cLuxProp@ part=BunkerVRHealProp(msBVRHealPart);

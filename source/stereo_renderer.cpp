@@ -132,7 +132,8 @@ bool StereoRenderer::render(void* scene,void* viewport,float delta,uint32_t mask
             delta*57.29578f);
     }
     if(!origin.transform(lifecycle.epoch,xr.inputGeneration(),nativeCamera,head,worldFromLocal,axis?&bodyAxis:nullptr,
-                         viewMotion==BVR_VIEW_HOLD_HEADING,gameplayMetric,viewMotion==BVR_VIEW_FULL_MOTION,snap))return false;
+                         viewMotion==BVR_VIEW_HOLD_HEADING,gameplayMetric,viewMotion==BVR_VIEW_FULL_MOTION,snap,
+                         scriptLadderActive(lifecycle.epoch)))return false;   // R88ae: the ladder attach turn follows Henri
     const Matrix worldHead=multiply(worldFromLocal,gameplayMetric.trackingPose(head));
     noteRenderedHead(lifecycle.epoch,worldHead);   // R88ac: the drawn head, for the gated test probe only
     for(unsigned i=0;i<2;++i) {

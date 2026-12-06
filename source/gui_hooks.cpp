@@ -672,6 +672,70 @@ bool modOwnedSet(void* set) {
     return set==subtitleSet||set==hintSet||set==bagSet||set==laserSet||set==craftSet||
            set==interactionTextSet||set==interactionLineSet;
 }
+// R88ad ultrawide (user decision 2026-12-05, "option 2"): the late eye HUD replay maps the stock HUD's full virtual
+// width onto the eye, so a desktop wider than 16:9 drew native 3D text narrower than at 16:9 (introtext eye captures,
+// 1920x1080 vs 2560x1080: the same line ~30% narrower at the same height). Wider than 16:9, every stock HUD record is
+// scaled vertically about the HUD's NDC centre by (16/9)/aspect: letters keep their 16:9 shape (about 25% smaller at
+// 21:9) and the whole screen stays visible. Full-screen layers (fades, black screens: taller than half the virtual
+// height) keep their placement. 16:9 and narrower are unchanged. Restored by content after the native draw, as the
+// crop clamp (records are sorted in place); scissor rectangles are scaled with their records and restored.
+struct HudScaled {void* gfx;float x,z,w,y,h,originalY,originalH;};
+constexpr unsigned hudScaledLimit=4096,hudClipLimit=64;
+HudScaled hudScaled[hudScaledLimit];unsigned hudScaledCount=0,hudScaleReports=0;
+struct HudClipSaved {float* clip;float y,h;};HudClipSaved hudClips[hudClipLimit];unsigned hudClipCount=0;
+// The HUD's virtual aspect is the game window's client aspect (1933: test windows on a 1440p monitor had 1920x997 =
+// 1.926 and 2.714 clients; the measured narrowing between them, 0.71, is their virtual-aspect ratio), so (16/9)/aspect
+// restores the 16:9 letter shape at any width.
+float lateHudUltrawideScale(void* set) {
+    const float vw=nativeRead<float>(set,0xfc),vh=nativeRead<float>(set,0x100);
+    if(!std::isfinite(vw)||!std::isfinite(vh)||vh<1.f||vw<1.f)return 1.f;
+    const float aspect=vw/vh;
+    if(!(aspect>16.f/9.f*1.01f)||aspect>8.f)return 1.f;
+    return (16.f/9.f)/aspect;
+}
+unsigned scaleLateHud(void* set,float s) {
+    hudScaledCount=0;hudClipCount=0;
+    if(!(s>0.f&&s<1.f))return 0;
+    const auto begin=nativeRead<uintptr_t>(set,0xb0),end=nativeRead<uintptr_t>(set,0xb8);
+    if(end<=begin||(end-begin)%0xd0)return 0;
+    const auto count=static_cast<unsigned>(std::min<uintptr_t>((end-begin)/0xd0,hudScaledLimit+1));
+    if(count>hudScaledLimit){if(hudScaleReports<12&&log){++hudScaleReports;log("Late HUD ultrawide scale skipped: set=%p records>%u",set,hudScaledLimit);}return 0;}
+    const float m5=nativeRead<float>(set,0x19c),m7=nativeRead<float>(set,0x1a4),vh=nativeRead<float>(set,0x100);
+    if(!std::isfinite(m5)||!std::isfinite(m7)||std::fabs(m5)<1e-9f)return 0;
+    const float centre=-m7/m5;   // virtual y at the eye's vertical centre
+    for(unsigned i=0;i<count;++i) {
+        auto* record=reinterpret_cast<void*>(begin+uintptr_t(i)*0xd0);
+        void* gfx=nativeRead<void*>(record,0);
+        const float y=nativeRead<float>(record,0xc),h=nativeRead<float>(record,0x18);
+        if(!gfx||!std::isfinite(y)||!std::isfinite(h)||std::fabs(h)>.5f*vh)continue;   // full-screen layers keep their place
+        const float ny=centre+(y-centre)*s,nh=h*s;
+        hudScaled[hudScaledCount++]={gfx,nativeRead<float>(record,8),nativeRead<float>(record,0x10),nativeRead<float>(record,0x14),ny,nh,y,h};
+        nativeWrite(record,0xc,ny);nativeWrite(record,0x18,nh);
+        if(auto* clip=nativeRead<float*>(record,0x28);clip&&clip[2]>0) {
+            bool seen=false;for(unsigned c=0;c<hudClipCount;++c)if(hudClips[c].clip==clip){seen=true;break;}
+            if(!seen&&hudClipCount<hudClipLimit){hudClips[hudClipCount++]={clip,clip[1],clip[3]};
+                clip[1]=centre+(clip[1]-centre)*s;clip[3]*=s;}
+        }
+    }
+    if(hudScaleReports<12&&log&&hudScaledCount){++hudScaleReports;
+        log("Late HUD ultrawide scale: set=%p records=%u scaled=%u clips=%u scale=%.3f centre=%.1f",set,count,hudScaledCount,hudClipCount,s,centre);}
+    return hudScaledCount;
+}
+void restoreScaledHud(void* set) {
+    const auto begin=nativeRead<uintptr_t>(set,0xb0),end=nativeRead<uintptr_t>(set,0xb8);
+    if(hudScaledCount&&end>begin&&(end-begin)%0xd0==0&&(end-begin)/0xd0<=hudScaledLimit)
+        for(auto at=begin;at<end;at+=0xd0) {
+            auto* record=reinterpret_cast<void*>(at);
+            const float y=nativeRead<float>(record,0xc),h=nativeRead<float>(record,0x18);void* gfx=nativeRead<void*>(record,0);
+            for(unsigned j=0;j<hudScaledCount;++j) {
+                const auto& m=hudScaled[j];
+                if(y==m.y&&h==m.h&&gfx==m.gfx&&nativeRead<float>(record,8)==m.x&&nativeRead<float>(record,0x10)==m.z&&nativeRead<float>(record,0x14)==m.w)
+                    {nativeWrite(record,0xc,m.originalY);nativeWrite(record,0x18,m.originalH);break;}
+            }
+        }
+    for(unsigned c=0;c<hudClipCount;++c){hudClips[c].clip[1]=hudClips[c].y;hudClips[c].clip[3]=hudClips[c].h;}
+    hudScaledCount=0;hudClipCount=0;
+}
 unsigned clampLateHud(void* set) {
     hudMovedCount=0;
     // Verified on both images (Ghidra, 2026-11-28): Steam FUN_140341fc0/FUN_140341a60 and Epic
@@ -746,12 +810,17 @@ void restoreLateHud(void* set) {
     hudMovedCount=0;
 }
 void drawObjects(void* set) {
-    if(drawingLate&&set&&!nativeRead<unsigned char>(set,0x135)&&hudBandSet&&!modOwnedSet(set)) {
-        // A stock 2D HUD set in the late eye replay: labels cut by the eye crop move inside it.
-        const unsigned moved=clampLateHud(set);
-        originalDrawObjects(set);
-        if(moved)restoreLateHud(set);
-        return;
+    if(drawingLate&&set&&!nativeRead<unsigned char>(set,0x135)&&!modOwnedSet(set)) {
+        // A stock 2D HUD set in the late eye replay: on a desktop wider than 16:9 its records keep their 16:9
+        // letter shape (R88ad), then labels cut by the eye crop move inside it.
+        const unsigned scaled=scaleLateHud(set,lateHudUltrawideScale(set));
+        const unsigned moved=hudBandSet?clampLateHud(set):0;
+        if(scaled||moved||hudBandSet) {
+            originalDrawObjects(set);
+            if(moved)restoreLateHud(set);
+            if(scaled)restoreScaledHud(set);
+            return;
+        }
     }
     if(drawingLate&&eyeFrustum&&(set==subtitleSet||(set==hintSet&&set)||(set==bagSet&&set)||(set==laserSet&&set)||(set==craftSet&&set)||(set==interactionHintDrawSet&&set))&&nativeRead<unsigned char>(set,0x135)) {
         // 2026-11-10 (headset report: no inventory on the bag; bagrender eye
@@ -882,9 +951,14 @@ void drawSet(void* set,void* context) {
         // Alyx modes: panel width = cc_vr_width fraction of d, anchored by the
         // follow state machine; Snap keeps the pre-R37 1.5 m comfort matrix.
         const bool alyx=!bag&&!hints&&alyxActive();
-        const float subtitleWidth=alyx?subtitle_alyx::widthFactor(subtitleWidthMode)*subtitleDistance:1.5f;
+        // R88ad ultrawide: Snap draws the GameHud-sized surface (desktop aspect) across 1.5 m, so a 21:9 desktop shrank
+        // its text to 74%. Wider than 16:9, the surface widens with the aspect; the text keeps its 16:9 angular size.
+        float snapWidth=1.5f;
+        if(!alyx&&!bag&&!hints){const float vw=nativeRead<float>(set,0xfc),vh=nativeRead<float>(set,0x100);
+            if(std::isfinite(vw)&&std::isfinite(vh)&&vh>1.f&&vw/vh>16.f/9.f&&vw/vh<8.f)snapWidth=1.5f*(vw/vh)/(16.f/9.f);}
+        const float subtitleWidth=alyx?subtitle_alyx::widthFactor(subtitleWidthMode)*subtitleDistance:snapWidth;
         const Matrix placement=bag?bagPanelLease(bagFrame):hints?hintComfort.matrix(1.8f*hintScale,subtitleDistance,.75f*hintScale):
-            alyx?follow.lease(subtitleWidth,subtitle_layout::virtualWidth,subtitle_layout::anchorY):comfort.matrix(1.5f,subtitleDistance,.9f);
+            alyx?follow.lease(subtitleWidth,subtitle_layout::virtualWidth,subtitle_layout::anchorY):comfort.matrix(snapWidth,subtitleDistance,.9f);
         const bool leased=lease.acquire(set,placement,bag?bagFrame.width:hints?1.8f*hintScale:subtitleWidth);
         if(leased&&!bag&&!hints&&visible) {
             drawnSubtitle.lease=placement;drawnSubtitle.width=subtitleWidth;drawnSubtitle.tick=GetTickCount64();
@@ -1129,6 +1203,7 @@ void guiPrepareViewport(void* viewport) {
     craftViewport=craftSet&&attachSet(viewport,craftSet)?viewport:nullptr;
 }
 float guiBagAspect(){return bagAspect;}
+
 // Engine thread (script OnGui). Ready while the eye viewport owns the bag
 // surface; the bag UI script draws into BVR_Bag only then.
 bool guiBagPanel(){return eligible()&&bagSet&&bagViewport&&bagViewport==attachedViewport;}

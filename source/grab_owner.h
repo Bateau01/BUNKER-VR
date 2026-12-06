@@ -86,6 +86,16 @@ public:
             if(!entry.hands&&!entry.reservation)entry.pending=true;
         }
     }
+    // R88ad: no transaction in progress anywhere (reservation, pending release, cleanup) and nothing owned by
+    // `side`. A settled entry owned only by the other hand (a held gun) is not an action of this hand.
+    bool idleFor(unsigned side)const {
+        if(side>=2)return false;
+        for(const auto& entry:entries){
+            if(!entry.generation)continue;
+            if(entry.reservation||entry.pending||entry.cleaning||(entry.hands&(1u<<side))||!entry.started)return false;
+        }
+        return true;
+    }
     bool owns(const GrabOwnerIdentity& id,unsigned side)const {
         if(side>=2)return false;
         for(const auto& entry:entries)

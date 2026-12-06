@@ -9853,7 +9853,10 @@ class cBunkerVRLifecycle
         // sequence latch keeps CustomControls hidden inside a seat sequence.
         if(state==ePlayerState_Sit || state==ePlayerState_InteractiveCameraAnimation)mSeatSequence=true;
         if(state==ePlayerState_Normal || state==ePlayerState_Grab)mSeatSequence=false;
-        cLux_VR_SceneHands(mEpoch,state==ePlayerState_Ladder || state==ePlayerState_ClimbLedge ||
+        // R88ad physical ladders: while the VR hands climb (PlayerState_Ladder sets BVR_PhysLadderHands each update in
+        // climbing state 1), they stay shown; the attach and the native exit keep Henri's animated arms.
+        bool bvrLadderHands=state==ePlayerState_Ladder && cScript_GetGlobalVarBool("BVR_PhysLadderHands");
+        cLux_VR_SceneHands(mEpoch,(state==ePlayerState_Ladder && !bvrLadderHands) || state==ePlayerState_ClimbLedge ||
             state==ePlayerState_Sit || (mSeatSequence && state==ePlayerState_CustomControls));
         // K4: before the grab dispatcher, so a crossbar grip edge is consumed
         // here and never also becomes a world grab.

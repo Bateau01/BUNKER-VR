@@ -63,6 +63,53 @@ template<class XR> DigitalSources digitalSources(const XR& xr){
     for(unsigned i=0;i<8;++i)s.merge(DigitalSources::extraSources[i],xr.extraButtonActive(i),xr.extraButton(i));
     return s;
 }
+// R88ad (user decision 2026-12-05): both thumbstick clicks = Pause on every controller. Fallback for
+// controllers whose menu button never reaches the game (PSVR2 Sense through SteamVR's Touch emulation:
+// pause lands on the right Options button; PS buttons are the dashboard). Order-free: a LEFT stick press
+// is held back from its own role (default Crouch, a press) for up to windowNs; the right stick down while
+// the left is held back forms the chord, whichever was pressed first. The right stick is never delayed:
+// its default role (Reset hands) is a 1 s hold, which the chord cancels by suppressing it. The chord
+// suppresses both sticks' roles until both are released and holds the pause level while both are down.
+// A left press released inside the window is still delivered, held down for flushNs so the update-rate
+// consumers (crouch, held crouch) cannot miss it. Prediction time in OpenXR nanoseconds, sampled once
+// per actual prediction (as DigitalBindings::sample).
+class StickChord {
+public:
+    static constexpr int64_t windowNs=100000000ll,flushNs=50000000ll;
+    static constexpr unsigned leftStick=0,rightStick=6;   // DigitalSources::handSources[h][0]
+    void clear(){*this=StickChord{};}
+    bool chordDown()const{return chord;}
+    // bypass: pass the sources through unchanged (remap capture, probes); clears pending state.
+    void filter(int64_t prediction,bool bypass,DigitalSources& s){
+        if(bypass||prediction<=0||prediction<last){clear();if(bypass||prediction<=0)return;}
+        if(prediction==last){apply(s);return;}
+        last=prediction;
+        const bool left=s.active[leftStick]&&s.down[leftStick],right=s.active[rightStick]&&s.down[rightStick];
+        if(chord){
+            if(!left&&!right){chord=false;state=Up;}
+            apply(s);return;
+        }
+        switch(state){
+        case Up:if(left){state=Pending;since=prediction;}break;
+        case Pending:
+            if(!left){state=Flush;since=prediction;}
+            else if(prediction-since>=windowNs)state=Passed;
+            break;
+        case Flush:if(prediction-since>=flushNs)state=left?Passed:Up;break;
+        case Passed:if(!left)state=Up;break;
+        }
+        if(state==Pending&&right)chord=true;
+        apply(s);
+    }
+private:
+    enum State:unsigned char {Up,Pending,Flush,Passed};
+    void apply(DigitalSources& s)const{
+        if(chord){s.down[leftStick]=s.down[rightStick]=false;return;}
+        if(state==Pending)s.down[leftStick]=false;
+        else if(state==Flush)s.down[leftStick]=s.active[leftStick];
+    }
+    State state=Up;int64_t since=0,last=0;bool chord=false;
+};
 class DigitalBindings {
 public:
     enum Role:unsigned {Primary,Secondary,Crouch,Inventory,Pause,CenterCamera,ResetHands,Roles};

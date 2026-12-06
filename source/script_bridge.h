@@ -41,6 +41,7 @@ bool scriptMovementRolesReady();
 void publishScriptRoomscale(const XrRuntime& xr,const Matrix& head,const Matrix& basis,Vec3 reference);
 bool consumeScriptRoomscaleRebase(uint64_t epoch,uint64_t generation,Vec3& local);
 bool consumeScriptLadderCenter(uint64_t epoch);   // R88ac: once at the start of a ladder climb
+bool scriptLadderActive(uint64_t epoch);           // R88ae: in the native ladder state (native turns follow Henri)
 void noteRenderedHead(uint64_t epoch,const Matrix& worldHead);   // R88ac: stereo renderer's drawn head (test probe)
 bool renderedHeadProbe(uint64_t epoch,Vec3* position);           // R88ac: gated read of it (VR_RenderedHeadProbe)
 bool applyScriptCrouchCamera(uint64_t epoch,Matrix& camera);

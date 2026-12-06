@@ -30,7 +30,15 @@ enum class Id : unsigned {
     BrickSmash, BreachExplosives,
     // R88s (user 2026-11-30): the trench's first revolver ammo boxes (storing at the shoulder), the opening
     // rags tutorial (store both, take out the bag, craft a bandage) and a one-time view re-center lesson.
-    AmmoStow, ClothStow, BagOpen, BagCraft, CenterButton, Count
+    AmmoStow, ClothStow, BagOpen, BagCraft, CenterButton,
+    // R88ad (user on R26MV): a live shell the pump ejected, and a live round a hand let go of; the round pulses.
+    LiveShellEject, DroppedRound,
+    // R88ag (user 2026-12-06): on a ladder with "Physical ladders" on, until the first hand grab.
+    LadderClimb,
+    // R88ag (user decision "Bound check only"): Pause has no physical button on this controller; the sticks pulse.
+    PauseChord,
+    // R88ag (user "Yes, one lesson"): the same pause lesson when Pause IS bound: its routed button pulses.
+    PauseButton, Count
 };
 struct Definition {
     std::string_view key;
@@ -68,7 +76,7 @@ inline constexpr Definition definitions[] = {
     {"revolver_open", L"Flick your wrist to\nopen the cylinder", {}, {.75,0,1,0}},
     {"revolver_close", L"Flick to close the revolver", {}, {.75,0,1,0}},
     {"shotgun_load", L"Take a shell from your\nleft shoulder and load it", L"Take a shell from your\nright shoulder and load it", {}, false, true},
-    {"shotgun_rack", L"Pull the slide back\nand push it forward", {}, {}},
+    {"shotgun_rack", L"Pull the slide back\nand push it forward", {}, {}, true},   // R88ad: the slide pulses
     {"key_insert", L"Insert the key, then turn\nit clockwise to unlock", {}, {0,0,2,0}, false, true},
     {"key_turn", L"Turn the key clockwise", {}, {}},   // user decision 2026-11-29: clockwise only
     // R88o (user 2026-11-29): at the first usable door lock, locked or not; the lock's button pulses
@@ -120,9 +128,20 @@ inline constexpr Definition definitions[] = {
     // One-time: shown once (12 s) after ~90 s of play, or retired by a re-center; the routed Center camera
     // button pulses on the controller model.
     // R88u (user 2026-12-01): the lesson also names animations that look wrong and collisions that do not line up.
-    {"center_button", L"Press to re-center if movement, holsters,\nanimations or collisions feel off", {}, {1.,12,1,1}, true}
+    {"center_button", L"Press to re-center if movement, holsters,\nanimations or collisions feel off", {}, {1.,12,1,1}, true},
+    // R88ad (user on R26MV): one-time each (the first pickup retires it); the loose round pulses (hint_round_*.msh).
+    {"live_shell_eject", L"That shell was still live.\nPick it up to keep it", {}, {.25,0,1,0}, true},
+    {"dropped_round", L"You dropped a round.\nPick it up to keep it", {}, {.5,0,1,0}, true},
+    // R88ag (user 2026-12-06): text only, above the main hand (the rungs are static level geometry: no pulse).
+    {"ladder_climb", L"Grip a rung and pull to climb.\nThe stick works too", {}, {.5,0,1,0}},
+    // R88ag: once per save (12 s, one display), only when the routed Pause role has no bound source; a chord pause
+    // retires it. On the left controller, its thumbstick pulsing (the right one as a second part where available).
+    {"pause_chord", L"Click both thumbsticks\ntogether to pause", {}, {1.,12,1,1}, true},
+    // R88ag: one pause lesson, two forms; the script shares their counts (either learned or shown = both).
+    {"pause_button", L"Press to pause", {}, {1.,12,1,1}, true}
 };
-inline bool controllerLesson(Id id){return (id>=Id::JournalButton&&id<=Id::RunToggleButton)||id==Id::HolsterPlace||id==Id::CenterButton;}
+inline bool controllerLesson(Id id){return (id>=Id::JournalButton&&id<=Id::RunToggleButton)||id==Id::HolsterPlace||id==Id::CenterButton||
+    id==Id::PauseChord||id==Id::PauseButton;}
 inline bool movementLesson(Id id){return id>=Id::CrouchButton&&id<=Id::RunToggleButton;}
 static_assert(std::size(definitions)==static_cast<unsigned>(Id::Count));
 inline const Definition* definition(Id id){
@@ -140,6 +159,7 @@ inline unsigned priority(Id id) {
     case Id::ResetButton:return 99;
     case Id::StorageButton:case Id::CrouchButton:case Id::JumpButton:case Id::RunButton:case Id::RunToggleButton:return 97;
     case Id::CenterButton:return 96;   // R88s: below every other controller lesson
+    case Id::PauseChord:case Id::PauseButton:return 96;   // R88ag: offered before center_button by the script
     case Id::FragThrow: case Id::FlareThrow: case Id::FuelPour:
     case Id::MedkitCork: case Id::BandageUnroll: case Id::TorchLightHeld:
     case Id::MolotovThrow: case Id::WrenchTurn: case Id::RevolverLoad:

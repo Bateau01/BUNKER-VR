@@ -22,8 +22,10 @@ public:
             if(armed[i]){pending|=1u<<i;pressTime=now;armed[i]=false;}
         }
     }
-    bool consume(uint64_t epoch,uint64_t now){
+    // slots (optional): which sources made the accepted press (bit i = source i), 0 when not accepted.
+    bool consume(uint64_t epoch,uint64_t now,unsigned* slots=nullptr){
         const bool accepted=pending&&epoch==mapEpoch&&now>=pressTime&&now-pressTime<=100;
+        if(slots)*slots=accepted?pending:0u;
         pending=0;return accepted;
     }
 private:

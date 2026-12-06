@@ -59,7 +59,7 @@ public:
     // removed, and ordinary native translation in the same frame still shows.
     bool transform(uint64_t worldEpoch,uint64_t inputEpoch,const Matrix& nativeCamera,
                    const Matrix& localHead,Matrix& worldFromLocal,const Vec3* bodyAxis=nullptr,
-                   bool holdHeading=false,WorldMetric metric={},bool followTilt=false,bool snapToScene=false) {
+                   bool holdHeading=false,WorldMetric metric={},bool followTilt=false,bool snapToScene=false,bool followNativeTurn=false) {
         if(!rigidMatrix(nativeCamera)||!rigidMatrix(localHead))return false;
         if(!(metric.unitsPerMetre>=.5f && metric.unitsPerMetre<=2.f))return false;
         Matrix nativeYaw{},headYaw{};
@@ -120,7 +120,12 @@ public:
         // yaw-only pivot below does not commute with a tilt, so it would drift
         // the room reference; it resumes on the first frame after the clip.
         const bool fullMotion=followTilt&&!holdHeading;
-        if(previousValid && !fullMotion) {
+        // R88ae (user on 1937: after getting on a ladder from the top the view sat above/behind Henri until a recentre):
+        // the head pivot and arc cancel below are for player turns (snap/stick); a NATIVE turn that re-places Henri
+        // (the ladder attach, up to 180 deg) swung his camera socket 0.2 m off the body axis on an arc the pivot then
+        // cancelled, leaving the view up to 0.4 m from his head with room-scale off. `followNativeTurn` turns the
+        // tracked space with the native camera instead (the view stays on Henri's head).
+        if(previousValid && !fullMotion && !followNativeTurn) {
             // D = Y'^-1 Y (yaw-only rotations commute with the reference yaw).
             const Matrix delta=multiply(inverseRigid(nativeYaw),previousYaw);
             if(std::fabs(delta.m[2])>1e-6f||delta.m[0]<1.f-1e-6f) {

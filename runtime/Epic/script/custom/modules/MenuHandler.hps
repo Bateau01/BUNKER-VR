@@ -1034,7 +1034,7 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
     [nosave] array<tString> mBVRLabels={"Controller vibration","Vibration strength","Menu distance","Subtitle distance",
             "Calibrate fingers","Cancel calibration","Turning","Movement options","Desktop mirror","Finger tracking",
             "Visual comfort","Texture budget boost","VR audio","VR help","Button bindings","Input mode","Foveated rendering","Crosshair","Interaction guides","Test vibration","Bag selection","Remote grab (experimental)",
-            "Ammunition insertion depth","Holster preset","Place revolver holster","Reset revolver holster","Subtitle follow","Subtitle width","Left-handed","Interaction hints","Reset interaction hints","Image effects","Screen overlays","Physics rate","Equipment and holsters","Hands and haptics","Menus and subtitles","World size"};
+            "Ammunition insertion depth","Holster preset","Place revolver holster","Reset revolver holster","Subtitle follow","Subtitle width","Left-handed","Interaction hints","Reset interaction hints","Image effects","Screen overlays","Physics rate","Equipment and holsters","Hands and haptics","Menus and subtitles","World size","Physical ladders"};
     [nosave] array<tString> mvBVRWorldSizes;
     [nosave] int mlBVRPendingRate=0;
     tString msBVRRateFocus="Cancel";
@@ -1070,7 +1070,7 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
         {
             mlBVRLayoutPage=page;
             mvBVRItems.resize(0);
-            if(page==0)mvBVRIds=array<int>={7,34,17,18,29,30,13};
+            if(page==0)mvBVRIds=array<int>={7,38,34,17,18,29,30,13};   // R88ad: 38 Physical ladders
             else if(page==1)mvBVRIds=array<int>={14,15,6,35};
             else if(page==2)mvBVRIds=array<int>={36,37,10,31,32,8,11,33};
             else if(page==3)mvBVRIds=array<int>={12};
@@ -1185,6 +1185,14 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
                         mbBVRInteractionHintsReset=true;BunkerVRCommitPreferences();
                     }
                 }
+                else if(id==38)
+                {
+                    // R88ad (user 2026-12-05): climb ladders hand over hand (the animated ladder stays). R88ag (user
+                    // 2026-12-06): default ON; only an explicit toggle writes the key, so a saved choice is kept.
+                    bool value=mpConfig.GetBool("BunkerVR","PhysicalLadders",true);
+                    bool next=OptionMenu_ButtonOptionsToggle(label,BunkerVRSettingsOrigin(),mlCurrentItemId,msBunkerVRSelected,value,mlActionHorizontal,right,info,mfTransitionAlpha);
+                    if(next!=value){mpConfig.SetBool("BunkerVR","PhysicalLadders",next);BunkerVRCommitPreferences();}
+                }
                 else if(id==28)
                 {
                     // R38 A3: Left-handed body zones (default off).
@@ -1287,7 +1295,8 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
         if(msBunkerVRSelected=="Calibrate fingers" || msBunkerVRSelected=="Cancel calibration" || msBunkerVRSelected=="Texture budget boost" || msBunkerVRSelected=="VR audio" ||
            msBunkerVRSelected=="Holster preset" || msBunkerVRSelected=="Place revolver holster" || msBunkerVRSelected=="Reset revolver holster" ||
            msBunkerVRSelected=="Subtitle distance" || msBunkerVRSelected=="Subtitle follow" || msBunkerVRSelected=="Subtitle width" ||
-           msBunkerVRSelected=="Left-handed" || msBunkerVRSelected=="Interaction hints" || msBunkerVRSelected=="Reset interaction hints")
+           msBunkerVRSelected=="Left-handed" || msBunkerVRSelected=="Interaction hints" || msBunkerVRSelected=="Reset interaction hints" ||
+           msBunkerVRSelected=="Physical ladders")
         {
             uint state=cLux_VR_FingerResetState();
             tString message="Calibrate the relaxed finger pose for this session. Release both triggers and grips, then hold your fingers comfortably open.";
@@ -1305,6 +1314,7 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
             // R38 A3: the hip hand follows the Left-handed setting.
             tString hipHand=cLux_VR_LeftHanded()?"left":"right";
             if(msBunkerVRSelected=="Left-handed")message="Mirrors every body zone for left-handed play: the shotgun on your left shoulder, the revolver on your left hip, the pocket watch on your left chest and the flashlight on your right chest. Ammunition, the bag and storing items move to your right shoulder.";
+            if(msBunkerVRSelected=="Physical ladders")message="Climb ladders hand over hand: grip a rung and pull to move. Near the top or bottom, Henri finishes getting on or off by himself. The thumbstick still climbs. Off uses the animated ladder climb.";
             if(msBunkerVRSelected=="Interaction hints")message="Shows short instructions beside the objects you can use. Show hints in Gameplay must also be on.";
             if(msBunkerVRSelected=="Reset interaction hints")message=mbBVRInteractionHintsReset?"Interaction hints reset.":"Show learned interaction hints again.";
             if(msBunkerVRSelected=="Holster preset")message="Choose the revolver holster position for standing or seated play. Each preset keeps its own position.";
@@ -1812,7 +1822,7 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
         label.mFontAlign=eFontAlign_Center;
         tString category=ImGui_GetTransCategory();
         ImGui_SetTransCategory("");
-        ImGui_DoLabelExt("BUNKER VR 1.00 - R26MV",label,
+        ImGui_DoLabelExt("BUNKER VR 1.00 - R26NX",label,
             OptionMenu_GetBotRightOffset(cVector2f(-340,58),1),OptionMenu_GetScaledSize(cVector2f(320,22)));
         ImGui_DoLabelExt("Created by: Bateau1",label,
             OptionMenu_GetBotRightOffset(cVector2f(-340,34),1),OptionMenu_GetScaledSize(cVector2f(320,22)));
@@ -1949,7 +1959,7 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
                 message+="\n";
             }
             if(mlBVRHelpPage==1)message+="\nRevolver cylinder: flick the wrist to open or close it, or push it shut with the other hand.\nRevolver spin: hold a light trigger pull, then squeeze and release Grip. Sweep up or down for a vertical spin, or sideways for a horizontal spin. Grip again to catch.";
-            else message+="\nReset hands: hold 1 second with right stick centered. Releases held items.";
+            else message+="\nReset hands: hold 1 second with right stick centered. Releases held items.\nPause: also click both sticks together, on any controller.";   // R88ad StickChord
             return message+"\nChange assignments in VR settings > Controls > Button bindings.";
         }
         return "Start with VR settings to choose turning, movement direction and comfort options.\n\n"+
@@ -2097,7 +2107,7 @@ class cScrMenuHandler : iScrUserModule, iScrUserModule_Interface, iScrMenuHandle
             msBVRButtonsSelected=OptionMenu_UpdateFocus("Restore defaults",msBVRButtonsSelected);
             BunkerVRButtonText("Select an action, then press one released button. Conflicts swap.\n"+
                 "Revolver spin: hold a light trigger pull. Squeeze and release Grip, sweep up/down or sideways, then Grip to catch.\n"+
-                "Reset hands: hold 1 second with right stick centered. Releases held items.",
+                "Reset hands: hold 1 s, right stick centered (releases held items). Both sticks clicked: Pause.",
                 cVector2f(120,footer+50),cVector2f(1000,110));
             bool back=MainMenu_DoBackButton(msBVRButtonsSelected,mfTransitionAlpha);
             if(back || ImGui_ActionTriggered(eImGuiAction_Cancel,true))

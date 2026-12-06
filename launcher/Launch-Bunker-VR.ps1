@@ -2,6 +2,14 @@ param([string]$GameDirectory='',[switch]$Check,[switch]$SkipUpdateCheck,[switch]
       [switch]$SkipSettingsRepair,[switch]$KeepSSAO,[int]$MonitorIndex=-1,[string]$SettingsPath='',
       [string]$ElevatedInject='')
 $ErrorActionPreference='Stop'
+# R88ad (player reports: the launcher window flashed and closed with no message): every launch leaves a transcript
+# in %LOCALAPPDATA%\BunkerVR\launcher-last.log (the elevated half appends to it). Never fatal.
+try {
+    $bvrTranscriptDir=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'BunkerVR'
+    [void][IO.Directory]::CreateDirectory($bvrTranscriptDir)
+    Start-Transcript -LiteralPath (Join-Path $bvrTranscriptDir 'launcher-last.log') -Append:([bool]$ElevatedInject) -Force | Out-Null
+} catch {}
+trap { Write-Host ('Bunker VR launcher error: '+$_.Exception.Message) -ForegroundColor Red; try { Stop-Transcript | Out-Null } catch {}; exit 1 }
 . (Join-Path $PSScriptRoot 'Bunker-VR-Support.ps1') -GameDirectory $GameDirectory -RuntimeDirectory $PSScriptRoot
 . (Join-Path $PSScriptRoot 'Bunker-VR-Settings.ps1')
 if(!$GameDirectory){
