@@ -4,7 +4,12 @@ $root=Split-Path -Parent $PSScriptRoot
 $stage=Join-Path $root "build/installer/candidate$BuildNumber"
 $manifest=Get-Content -Raw -LiteralPath (Join-Path $stage 'installer-manifest.json') | ConvertFrom-Json
 if($manifest.Build -ne $BuildNumber){throw 'Candidate identity mismatch'}
-if ($manifest.Version -cnotmatch '^1\.00-(R26[A-Z]{2,}|S26AA|[0-9]{5})$'){throw 'Invalid public release version'}
+if ($manifest.Version -cnotmatch '^[0-9]+\.[0-9]{2}-(R26[A-Z]{2,}|S26AA|[0-9]{5})$' -and $manifest.Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+-R26[A-Z]{2,}$'){throw 'Invalid public release version'}
+# The window shows the full version like SOMA VR ("Bunker VR | 1.01-R26NZ"); file version <major>.<minor>.0.<build>
+# (1.01 -> 1.1.0.<build>; SetupCommand checks only the revision). The single 1954 release used "v1.0.1".
+if ($manifest.Version -cmatch '^([0-9]+\.[0-9]+\.[0-9]+)-R26'){$displayVersion='v'+$Matches[1];$fileVersion=$Matches[1]}
+elseif ($manifest.Version -cmatch '^([0-9]+)\.([0-9]{2})-'){$displayVersion=$manifest.Version;$fileVersion=('{0}.{1}.0' -f [int]$Matches[1],[int]$Matches[2])}
+else {throw 'Invalid public release version'}
 $fileName="BUNKER-VR-$($manifest.Version)-Setup.exe"
 if(!$OutputDirectory){$OutputDirectory=Join-Path $root 'build/installer/standalone'}
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
@@ -24,7 +29,7 @@ $manifestHash=(Get-FileHash -LiteralPath (Join-Path $stage 'installer-manifest.j
 $receiptScratch=[IO.Path]::ChangeExtension($archive,'json')
 try {
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive)
-[IO.File]::WriteAllText($metadata,('[assembly:System.Reflection.AssemblyCompany("Bateau1")][assembly:System.Reflection.AssemblyProduct("Amnesia: The Bunker VR")][assembly:System.Reflection.AssemblyTitle("Bunker VR Setup")][assembly:System.Reflection.AssemblyFileVersion("1.0.0.{1}")][assembly:System.Reflection.AssemblyInformationalVersion("{0}")]' -f $manifest.Version,$BuildNumber))
+[IO.File]::WriteAllText($metadata,('[assembly:System.Reflection.AssemblyCompany("Bateau1")][assembly:System.Reflection.AssemblyProduct("Amnesia: The Bunker VR")][assembly:System.Reflection.AssemblyTitle("Bunker VR Setup")][assembly:System.Reflection.AssemblyFileVersion("{2}.{1}")][assembly:System.Reflection.AssemblyInformationalVersion("{0}")]' -f $displayVersion,$BuildNumber,$fileVersion))
 $art=@("/win32icon:$PSScriptRoot/art/bunker.ico","/resource:$PSScriptRoot/art/poster.jpg,BunkerVR.poster.jpg","/resource:$PSScriptRoot/art/capsule.jpg,BunkerVR.capsule.jpg")
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$candidateExe" "/resource:$archive,BunkerVR.payload.zip" "/win32manifest:$PSScriptRoot/installer.manifest" /r:System.IO.Compression.dll /r:System.Web.Extensions.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll $art $metadata $sources
 if($LASTEXITCODE -ne 0){throw 'Standalone installer compilation failed'}
