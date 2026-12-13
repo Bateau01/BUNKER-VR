@@ -2,8 +2,9 @@
 name: BUNKER-VR Bug report
 about: Create a bug report for BUNKER-VR.
 title: Bug report for BUNKER-VR
-labels: ''
-assignees: ''
+labels: bug
+assignees: Bateau01
+type: Bug
 
 ---
 
