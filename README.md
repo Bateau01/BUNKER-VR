@@ -107,7 +107,6 @@ This mod was created using my existing hardware setup, which includes a Steam Fr
 - `source/`: the native runtime and launcher C++ code, used by all three storefronts with the two executable profiles in `store-source/`.
 - `scripts/game/`: the AngelScript sources. `scripts/tools/`: build, packaging and development tools.
 - `launcher/`: launcher support files.
-- `assets/` and `authoring/`: meshes, textures, sounds, animation data, the test map and Blender projects.
 - `installer/`: the Windows setup source and artwork.
 - `reference/`: the SOMA VR audio adapter source.
 - `docs/`: build instructions, adaptation notes and native compiler receipts.
@@ -165,4 +164,4 @@ A: Enable "Desktop mirror" in your VR settings, under "VIDEO". You might need to
 
 This project was created with AI assistance. Despite that, I've already poured over 300 hours on this project. HPL3.5 is not an easy engine to work with, and this mod took a lot of iterating, testing, decompilation, fixing, and testing again.
 
-Please don't use my code without my explicit permission.
+Please don't use or upload my code or VR mod without my explicit permission.
